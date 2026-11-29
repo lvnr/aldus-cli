@@ -1,0 +1,738 @@
+import { access, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { aldusHomeDir, normalizeApiUrl } from "./auth.js";
+import { sha256Hex } from "./lock.js";
+
+/** Matches `src/vision/engine/revision.ts` (`public/matenadar/<first 12>/matenadar.wasm`). */
+export const MATENADAR_WASM_REVISION = "630a688ae88940c8662a5491d36aebe78ba2680f";
+export const MATENADAR_WASM_SHORT_REV = MATENADAR_WASM_REVISION.slice(0, 12);
+export const SOFT_PPI = 200;
+
+type MatenadarExports = {
+  memory: WebAssembly.Memory;
+  mt_alloc(len: number): number;
+  mt_result_ptr(): number;
+  mt_result_len(): number;
+  mt_font(ptr: number, len: number): number;
+  mt_file(pathPtr: number, pathLen: number, dataPtr: number, dataLen: number): number;
+  mt_call(ptr: number, len: number): number;
+};
+
+export type Issue = {
+  severity: "error" | "warning" | "info";
+  code: string;
+  page?: number | null;
+  node?: string | null;
+  message: string;
+};
+
+export type PageInfo = {
+  page: number;
+  label: string;
+  side: "recto" | "verso";
+  item?: string | null;
+  master?: string | null;
+  trim: { w: number; h: number };
+  bleed: { top: number; right: number; bottom: number; left: number };
+  margins: { top: number; bottom: number; inside: number; outside: number } | null;
+};
+
+export type FaceUsed = {
+  family: string;
+  weight: number;
+  italic: boolean;
+  stretch: number;
+  pages: number[];
+};
+
+export type Opened = {
+  pages: number;
+  problems?: unknown[];
+  warnings?: unknown[];
+  diagnostics: Issue[];
+};
+
+export type CheckOptions = {
+  safe?: string;
+  gutter?: string;
+  min_ppi?: number;
+};
+
+export class MatenadarEngineError extends Error {
+  readonly status: 400 | 500 | 501;
+
+  constructor(message: string, status: 400 | 500 | 501 = 400) {
+    super(message);
+    this.name = "MatenadarEngineError";
+    this.status = status;
+  }
+}
+
+function printResolutionIssues<T extends { code: string; severity: string }>(
+  issues: readonly T[],
+  minimum = SOFT_PPI,
+): T[] {
+  return issues.map((issue) =>
+    issue.code === "low-resolution" && minimum <= SOFT_PPI ? { ...issue, severity: "warning" } : issue,
+  );
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+/**
+ * Low-level wrapper around `matenadar.wasm`, matching `src/lib/machine/engine.ts` exactly:
+ * `mt_alloc` -> copy bytes -> `mt_font` / `mt_file` / `mt_call` -> read `mt_result_ptr`/`mt_result_len`.
+ */
+export class MatenadarEngine {
+  private readonly x: MatenadarExports;
+  private minimumPpi = SOFT_PPI;
+
+  constructor(exportsObj: MatenadarExports) {
+    this.x = exportsObj;
+  }
+
+  /** Adds a font file; returns how many faces it holds. */
+  addFont(data: Uint8Array): number {
+    const [ptr, len] = this.put(data);
+    return (this.done(this.x.mt_font(ptr, len), "json") as { faces: number }).faces;
+  }
+
+  /** Adds a picture or drawing at `filePath` under the document's root. */
+  addFile(filePath: string, data: Uint8Array): void {
+    const [pathPtr, pathLen] = this.put(encoder.encode(filePath));
+    const [dataPtr, dataLen] = this.put(data);
+    this.done(this.x.mt_file(pathPtr, pathLen, dataPtr, dataLen), "json");
+  }
+
+  /** Returns the font folders and files a document names. */
+  assets(doc: unknown): { fonts: string[]; files: string[] } {
+    return this.call("assets", { doc }) as { fonts: string[]; files: string[] };
+  }
+
+  /** Opens and lays out a Matenadar document. */
+  open(doc: unknown, check?: CheckOptions): Opened {
+    const options = { min_ppi: SOFT_PPI, ...check };
+    this.minimumPpi = options.min_ppi;
+    const opened = this.call("open", { doc, check: options }) as Opened;
+    return {
+      ...opened,
+      diagnostics: printResolutionIssues(opened.diagnostics ?? [], this.minimumPpi),
+    };
+  }
+
+  /** Returns the font families loaded into this engine instance. */
+  families(): string[] {
+    return this.call("fonts", {}) as string[];
+  }
+
+  pages(): PageInfo[] {
+    return this.call("pages", {}) as PageInfo[];
+  }
+
+  spreads(): number[][] {
+    return this.call("spreads", {}) as number[][];
+  }
+
+  svg(page: number, bleed = false): string {
+    return this.call("svg", { page, bleed }, "text") as string;
+  }
+
+  png(page: number, options: { dpi?: number; scale?: number; bleed?: boolean } = {}): Uint8Array {
+    return this.call(
+      "png",
+      { page, dpi: options.dpi, scale: options.scale, bleed: options.bleed ?? false },
+      "bytes",
+    ) as Uint8Array;
+  }
+
+  rgba(page: number, scale = 1, bleed = false): { width: number; height: number; data: Uint8Array } {
+    const out = this.call("rgba", { page, scale, bleed }, "bytes") as Uint8Array;
+    const head = new DataView(out.buffer, out.byteOffset, 8);
+    return { width: head.getUint32(0, true), height: head.getUint32(4, true), data: out.subarray(8) };
+  }
+
+  pdf(): Uint8Array {
+    return this.call("pdf", {}, "bytes") as Uint8Array;
+  }
+
+  fingerprint(): string[] {
+    return this.call("fingerprint", {}) as string[];
+  }
+
+  fontsUsed(): FaceUsed[] {
+    return this.call("fonts_used", {}) as FaceUsed[];
+  }
+
+  layout(pages?: number[]): unknown[] {
+    return this.call("layout", pages ? { pages } : {}) as unknown[];
+  }
+
+  diagnostics(): Issue[] {
+    return printResolutionIssues(this.call("diagnostics", {}) as Issue[], this.minimumPpi);
+  }
+
+  check(options: CheckOptions = {}): Issue[] {
+    const check = { min_ppi: SOFT_PPI, ...options };
+    return printResolutionIssues(this.call("check", check) as Issue[], check.min_ppi);
+  }
+
+  call(
+    method: string,
+    params: Record<string, unknown>,
+    kind: "json" | "text" | "bytes" = "json",
+  ): unknown {
+    const [ptr, len] = this.put(encoder.encode(JSON.stringify({ method, params })));
+    return this.done(this.x.mt_call(ptr, len), kind);
+  }
+
+  private put(data: Uint8Array): [number, number] {
+    const ptr = this.x.mt_alloc(data.length) >>> 0;
+    new Uint8Array(this.x.memory.buffer, ptr, data.length).set(data);
+    return [ptr, data.length];
+  }
+
+  private done(status: number, kind: "json" | "text" | "bytes"): unknown {
+    const ptr = this.x.mt_result_ptr() >>> 0;
+    const len = this.x.mt_result_len() >>> 0;
+    const out = new Uint8Array(this.x.memory.buffer, ptr, len).slice();
+
+    if (status !== 0) {
+      const message = decoder.decode(out);
+      throw new MatenadarEngineError(message, /unknown method/i.test(message) ? 501 : 400);
+    }
+
+    if (kind === "bytes") return out;
+    const text = decoder.decode(out);
+    return kind === "text" ? text : JSON.parse(text);
+  }
+}
+
+async function fileExists(target: string): Promise<boolean> {
+  try {
+    await access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function wasmCachePath(
+  revision = MATENADAR_WASM_REVISION,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return path.join(aldusHomeDir(env), "cache", "wasm", revision.slice(0, 12), "matenadar.wasm");
+}
+
+export function fontCacheDir(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(aldusHomeDir(env), "cache", "fonts");
+}
+
+/** Reads a cached font from `~/.aldus/cache/fonts/<sha256>`, verifying its hash. */
+export async function readCachedFont(
+  sha256: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<Uint8Array | null> {
+  const target = path.join(fontCacheDir(env), sha256);
+  try {
+    const buf = await readFile(target);
+    const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    return sha256Hex(bytes) === sha256 ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Atomically stores a font in `~/.aldus/cache/fonts/<sha256>` for reuse across books. */
+export async function writeCachedFont(
+  bytes: Uint8Array,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const digest = sha256Hex(bytes);
+  const dir = fontCacheDir(env);
+  const target = path.join(dir, digest);
+
+  if (await fileExists(target)) return digest;
+
+  await mkdir(dir, { recursive: true });
+  const tmp = path.join(dir, `.${digest}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);
+  await writeFile(tmp, bytes);
+  await rename(tmp, target);
+  return digest;
+}
+
+export type ResolveWasmOptions = {
+  wasmPath?: string;
+  cwd?: string;
+  revision?: string;
+  env?: NodeJS.ProcessEnv;
+  apiUrl?: string;
+  wasmUrl?: string;
+  /** The server-named SHA-256 of the WebAssembly; a download (or cached copy) that doesn't match is refused. */
+  sha256?: string;
+  fetch?: typeof fetch;
+};
+
+/** Reads the engine the server names (checkpoint `engine.matenadar`) into wasm options. */
+export function engineWasmOptions(
+  engine: { revision?: string; url?: string; sha256?: string } | null | undefined,
+  apiUrl?: string,
+): Pick<ResolveWasmOptions, "revision" | "wasmUrl" | "sha256"> {
+  const revision = typeof engine?.revision === "string" && /^[0-9a-f]{12,64}$/i.test(engine.revision) ? engine.revision : null;
+  if (!revision) return {};
+  let wasmUrl: string | undefined;
+  if (typeof engine?.url === "string" && engine.url.trim()) {
+    try {
+      wasmUrl = new URL(engine.url.trim(), apiUrl ? `${normalizeApiUrl(apiUrl)}/` : undefined).toString();
+    } catch {
+      wasmUrl = undefined;
+    }
+  }
+  const sha256 = typeof engine?.sha256 === "string" && /^[0-9a-f]{64}$/i.test(engine.sha256) ? engine.sha256.toLowerCase() : undefined;
+  return { revision, ...(wasmUrl ? { wasmUrl } : {}), ...(sha256 ? { sha256 } : {}) };
+}
+
+async function cachedCopyMatches(target: string, sha256: string | undefined): Promise<boolean> {
+  if (!sha256) return true;
+  const sidecar = `${target}.sha256`;
+  const noted = await readFile(sidecar, "utf8").then((t) => t.trim()).catch(() => null);
+  if (noted === sha256) return true;
+  const buf = await readFile(target).catch(() => null);
+  if (!buf) return false;
+  const actual = sha256Hex(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+  if (actual !== sha256) return false;
+  await writeFile(sidecar, `${actual}\n`, "utf8").catch(() => undefined);
+  return true;
+}
+
+/**
+ * Finds or downloads `matenadar.wasm`:
+ * 1. Explicit `options.wasmPath`
+ * 2. `ALDUS_MATENADAR_WASM` (or `MACHINE_MATENADAR_WASM`) env var
+ * 3. Bundled `packages/aldus-cli/wasm/matenadar.wasm` (built-in revision only)
+ * 4. Repo `public/matenadar/<rev12>/matenadar.wasm` (searching upward from cwd and package root)
+ * 5. Local cache `~/.aldus/cache/wasm/<rev12>/matenadar.wasm` (checked against `sha256` when given)
+ * 6. Downloads once into the local cache from `wasmUrl`, else `<apiUrl>/matenadar/<rev12>/matenadar.wasm`.
+ */
+export async function resolveWasmPath(options: ResolveWasmOptions = {}): Promise<string> {
+  const env = options.env ?? process.env;
+  const revision = options.revision ?? MATENADAR_WASM_REVISION;
+  const shortRev = revision.slice(0, 12);
+
+  if (options.wasmPath?.trim()) {
+    const explicit = path.resolve(options.wasmPath.trim());
+    if (await fileExists(explicit)) return explicit;
+    throw new Error(`matenadar.wasm not found at explicit path: ${explicit}`);
+  }
+
+  const envPath = env.ALDUS_MATENADAR_WASM?.trim() || env.MACHINE_MATENADAR_WASM?.trim();
+  if (envPath) {
+    const resolved = path.resolve(envPath);
+    if (await fileExists(resolved)) return resolved;
+    throw new Error(`matenadar.wasm not found at ALDUS_MATENADAR_WASM=${resolved}`);
+  }
+
+  const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const candidates: string[] =
+    revision === MATENADAR_WASM_REVISION ? [path.join(pkgRoot, "wasm", "matenadar.wasm")] : [];
+
+  const searchRoots = [path.resolve(options.cwd ?? process.cwd()), pkgRoot];
+  for (const start of searchRoots) {
+    let cur = start;
+    for (let depth = 0; depth < 5; depth += 1) {
+      candidates.push(path.join(cur, "public", "matenadar", shortRev, "matenadar.wasm"));
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+
+  for (const candidate of candidates) {
+    if ((await fileExists(candidate)) && (await cachedCopyMatches(candidate, options.sha256))) return candidate;
+  }
+
+  const cached = wasmCachePath(revision, env);
+  if ((await fileExists(cached)) && (await cachedCopyMatches(cached, options.sha256))) return cached;
+
+  const downloadUrl =
+    options.wasmUrl?.trim() ||
+    (options.apiUrl?.trim() ? `${normalizeApiUrl(options.apiUrl)}/matenadar/${shortRev}/matenadar.wasm` : null);
+
+  if (downloadUrl) {
+    const fetchImpl = options.fetch ?? globalThis.fetch;
+    const response = await fetchImpl(downloadUrl);
+    if (!response.ok) {
+      throw new Error(`Failed to download matenadar.wasm from ${downloadUrl} (status ${response.status}).`);
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const actual = sha256Hex(bytes);
+    if (options.sha256 && actual !== options.sha256) {
+      throw new Error(
+        `The layout engine downloaded from ${downloadUrl} is damaged (SHA-256 ${actual.slice(0, 12)}…, expected ${options.sha256.slice(0, 12)}…). Try again.`,
+      );
+    }
+    await mkdir(path.dirname(cached), { recursive: true });
+    const tmp = `${cached}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+    await writeFile(tmp, bytes);
+    await rename(tmp, cached);
+    await writeFile(`${cached}.sha256`, `${actual}\n`, "utf8").catch(() => undefined);
+    return cached;
+  }
+
+  throw new Error(
+    `Could not locate matenadar.wasm (rev ${shortRev}). Set ALDUS_MATENADAR_WASM or place it at ${cached}.`,
+  );
+}
+
+const compiledModules = new Map<string, Promise<WebAssembly.Module>>();
+
+/** Compiles `matenadar.wasm` once per resolved path and caches the `WebAssembly.Module`. */
+export async function loadWasmModule(options: ResolveWasmOptions = {}): Promise<{
+  wasmPath: string;
+  module: WebAssembly.Module;
+}> {
+  const resolvedPath = await resolveWasmPath(options);
+  let pending = compiledModules.get(resolvedPath);
+  if (!pending) {
+    pending = readFile(resolvedPath).then((buf) => WebAssembly.compile(buf));
+    pending.catch(() => {
+      compiledModules.delete(resolvedPath);
+    });
+    compiledModules.set(resolvedPath, pending);
+  }
+  return { wasmPath: resolvedPath, module: await pending };
+}
+
+/** Instantiates a fresh `MatenadarEngine` from the cached compiled WASM module. */
+export async function createMatenadarEngine(options: ResolveWasmOptions = {}): Promise<MatenadarEngine> {
+  const { module } = await loadWasmModule(options);
+  const instance = await WebAssembly.instantiate(module, {});
+  return new MatenadarEngine(instance.exports as unknown as MatenadarExports);
+}
+
+const FONT_EXT_RE = /\.(?:ttf|otf|woff2|ttc)$/i;
+
+async function collectFontFilesInDir(dir: string, out: string[]): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await collectFontFilesInDir(full, out);
+    } else if (entry.isFile() && FONT_EXT_RE.test(entry.name)) {
+      out.push(full);
+    }
+  }
+}
+
+async function loadWorkspaceAndCachedFonts(
+  bookDir: string,
+  docFontDirs: readonly string[],
+  extraFontDirs: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ loadedCount: number; cachedCount: number; buffers: Uint8Array[] }> {
+  const seenHashes = new Set<string>();
+  const buffers: Uint8Array[] = [];
+  let cachedCount = 0;
+
+  const candidateDirs = [
+    ...extraFontDirs.map((d) => path.resolve(bookDir, d)),
+    ...docFontDirs.map((d) => path.resolve(bookDir, d)),
+    path.join(bookDir, "fonts"),
+    path.join(bookDir, "design", "fonts"),
+    path.join(bookDir, "assets", "fonts"),
+  ];
+
+  const fontFiles: string[] = [];
+  const visitedDirs = new Set<string>();
+  for (const dir of candidateDirs) {
+    if (visitedDirs.has(dir)) continue;
+    visitedDirs.add(dir);
+    await collectFontFilesInDir(dir, fontFiles);
+  }
+
+  for (const file of fontFiles) {
+    const buf = await readFile(file);
+    const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    const digest = sha256Hex(bytes);
+    if (seenHashes.has(digest)) continue;
+    seenHashes.add(digest);
+    buffers.push(bytes);
+    await writeCachedFont(bytes, env).catch(() => undefined);
+  }
+
+  // Also load any fonts already cached in `~/.aldus/cache/fonts/<sha256>`.
+  const cacheDir = fontCacheDir(env);
+  try {
+    const cachedEntries = await readdir(cacheDir, { withFileTypes: true });
+    for (const entry of cachedEntries) {
+      if (!entry.isFile() || !/^[0-9a-f]{64}$/.test(entry.name)) continue;
+      if (seenHashes.has(entry.name)) continue;
+      const bytes = await readCachedFont(entry.name, env);
+      if (!bytes) continue;
+      seenHashes.add(entry.name);
+      buffers.push(bytes);
+      cachedCount += 1;
+    }
+  } catch {
+    // Cache directory does not exist yet.
+  }
+
+  return { loadedCount: buffers.length, cachedCount, buffers };
+}
+
+export type PreviewPageEntry = {
+  page: number;
+  label: string;
+  side: "recto" | "verso";
+  fingerprint: string;
+  png: string | null;
+  svg: string | null;
+  trim: { w: number; h: number };
+};
+
+export type PreviewManifest = {
+  doc: string;
+  engineRevision: string;
+  builtAt: string;
+  dpi: number;
+  pageCount: number;
+  pages: PreviewPageEntry[];
+  spreads: number[][];
+  fingerprints: string[];
+  diagnostics: Issue[];
+  facesUsed: FaceUsed[];
+  missingFiles: string[];
+};
+
+export type BuildLocalPagesOptions = {
+  doc?: string;
+  dpi?: number;
+  scale?: number;
+  format?: "png" | "svg" | "both";
+  bleed?: boolean;
+  pages?: number[];
+  outDir?: string;
+  check?: CheckOptions;
+  wasmPath?: string;
+  fontDirs?: string[];
+  env?: NodeJS.ProcessEnv;
+  apiUrl?: string;
+  /** The engine the server names (checkpoint `engine.matenadar`); the built-in revision otherwise. */
+  engine?: { revision?: string; url?: string; sha256?: string } | null;
+  fetch?: typeof fetch;
+};
+
+export type BuildLocalPagesResult = PreviewManifest & {
+  previewDir: string;
+  manifestPath: string;
+  wasmPath: string;
+  timings: Record<string, number>;
+};
+
+function padPageNumber(page: number, total: number): string {
+  const width = total >= 1000 ? 4 : 3;
+  return String(page).padStart(width, "0");
+}
+
+/** A whole Matenadar document (what the engine lays out as it is), as against a design Aldus sets with the chapters. */
+function isWholeDocument(doc: unknown): boolean {
+  return typeof doc === "object" && doc !== null && !Array.isArray(doc) && "matenadar" in doc;
+}
+
+async function resolveDocPath(bookDir: string, explicitDoc?: string): Promise<{ rel: string; abs: string }> {
+  if (explicitDoc?.trim()) {
+    const abs = path.resolve(bookDir, explicitDoc.trim());
+    if (!(await fileExists(abs))) {
+      throw new Error(`Document file not found: ${explicitDoc} (${abs})`);
+    }
+    const rel = path.relative(bookDir, abs).replace(/\\/g, "/");
+    return { rel, abs };
+  }
+
+  for (const candidate of ["design/interior.json", "interior.json"]) {
+    const abs = path.join(bookDir, ...candidate.split("/"));
+    if (await fileExists(abs)) {
+      return { rel: candidate, abs };
+    }
+  }
+
+  throw new Error(
+    "This book has no page design yet (design/interior.json). Lay its pages out in Aldus once (the Pages room's Lay out the pages, or the connector's lay_out_pages), then `aldus pull` and build here.",
+  );
+}
+
+async function readLocalAsset(bookDir: string, docDir: string, assetName: string): Promise<Uint8Array | null> {
+  const normalized = assetName.replace(/\\/g, "/").replace(/^\.\//, "");
+  const candidates = [
+    path.resolve(bookDir, normalized),
+    path.resolve(docDir, normalized),
+  ];
+
+  for (const candidate of candidates) {
+    if (!candidate.startsWith(path.resolve(bookDir))) continue;
+    try {
+      const buf = await readFile(candidate);
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Runs a local Matenadar WASM layout and preview render into `build/preview/` ($0 server cost).
+ * Writes PNG/SVG renders and `build/preview/manifest.json`, returning diagnostics and per-page fingerprints.
+ */
+export async function buildLocalPages(
+  bookDir: string,
+  options: BuildLocalPagesOptions = {},
+): Promise<BuildLocalPagesResult> {
+  const rootDir = path.resolve(bookDir);
+  const env = options.env ?? process.env;
+  const dpi = options.dpi ?? 150;
+  const format = options.format ?? "png";
+  const bleed = options.bleed ?? false;
+  const timings: Record<string, number> = {};
+  let mark = performance.now();
+  const lap = (name: string) => {
+    const now = performance.now();
+    timings[name] = Math.round(now - mark);
+    mark = now;
+  };
+
+  const docLoc = await resolveDocPath(rootDir, options.doc);
+  const docRaw = await readFile(docLoc.abs, "utf8");
+  const doc = JSON.parse(docRaw) as unknown;
+
+  if (!isWholeDocument(doc)) {
+    throw new Error(
+      `This book's design (${docLoc.rel}) is set with its chapters by Aldus, not laid out here: run \`aldus push\`, have Aldus lay the pages out (the Pages room, or the connector's lay_out_pages, free and with no AI), then look at them there or \`aldus pull\`. A whole page design (a Matenadar document) builds here.`,
+    );
+  }
+
+  const engineOptions = engineWasmOptions(options.engine, options.apiUrl);
+  const engineRevision = engineOptions.revision ?? MATENADAR_WASM_REVISION;
+  const { wasmPath: resolvedWasm, module } = await loadWasmModule({
+    wasmPath: options.wasmPath,
+    cwd: rootDir,
+    env,
+    apiUrl: options.apiUrl,
+    ...engineOptions,
+    fetch: options.fetch,
+  });
+  const instance = await WebAssembly.instantiate(module, {});
+  const engine = new MatenadarEngine(instance.exports as unknown as MatenadarExports);
+  lap("engine");
+
+  const referenced = engine.assets(doc);
+  const docDir = path.dirname(docLoc.abs);
+  const missingFiles: string[] = [];
+
+  for (const assetName of referenced.files) {
+    const bytes = await readLocalAsset(rootDir, docDir, assetName);
+    if (!bytes) {
+      missingFiles.push(assetName);
+      continue;
+    }
+    engine.addFile(assetName, bytes);
+  }
+
+  const fontSet = await loadWorkspaceAndCachedFonts(
+    rootDir,
+    referenced.fonts,
+    options.fontDirs ?? [],
+    env,
+  );
+  for (const fontBytes of fontSet.buffers) {
+    try {
+      engine.addFont(fontBytes);
+    } catch {
+      // Ignore corrupt or unsupported font files in cache/workspace
+    }
+  }
+  lap("assets");
+
+  const opened = engine.open(doc, options.check);
+  const pageInfos = engine.pages();
+  const spreads = engine.spreads();
+  const fingerprints = engine.fingerprint();
+  const facesUsed = engine.fontsUsed();
+  lap("layout");
+
+  const previewDir = path.resolve(rootDir, options.outDir ?? path.join("build", "preview"));
+  await mkdir(previewDir, { recursive: true });
+
+  const requestedPages = options.pages
+    ? options.pages.filter((n) => Number.isInteger(n) && n >= 1 && n <= opened.pages)
+    : Array.from({ length: opened.pages }, (_, idx) => idx + 1);
+
+  const previewPages: PreviewPageEntry[] = [];
+  for (const pageNum of requestedPages) {
+    const info = pageInfos[pageNum - 1];
+    const stem = `page-${padPageNumber(pageNum, opened.pages)}`;
+    let pngRel: string | null = null;
+    let svgRel: string | null = null;
+
+    if (format === "png" || format === "both") {
+      const pngBytes = engine.png(pageNum, { dpi, scale: options.scale, bleed });
+      const pngAbs = path.join(previewDir, `${stem}.png`);
+      await writeFile(pngAbs, pngBytes);
+      pngRel = path.relative(rootDir, pngAbs).replace(/\\/g, "/");
+    }
+
+    if (format === "svg" || format === "both") {
+      const svgText = engine.svg(pageNum, bleed);
+      const svgAbs = path.join(previewDir, `${stem}.svg`);
+      await writeFile(svgAbs, svgText, "utf8");
+      svgRel = path.relative(rootDir, svgAbs).replace(/\\/g, "/");
+    }
+
+    previewPages.push({
+      page: pageNum,
+      label: info?.label ?? String(pageNum),
+      side: info?.side ?? (pageNum % 2 === 1 ? "recto" : "verso"),
+      fingerprint: fingerprints[pageNum - 1] ?? "",
+      png: pngRel,
+      svg: svgRel,
+      trim: info?.trim ?? { w: 0, h: 0 },
+    });
+  }
+  lap("render");
+
+  const manifest: PreviewManifest = {
+    doc: docLoc.rel,
+    engineRevision,
+    builtAt: new Date().toISOString(),
+    dpi,
+    pageCount: opened.pages,
+    pages: previewPages,
+    spreads,
+    fingerprints,
+    diagnostics: opened.diagnostics,
+    facesUsed,
+    missingFiles,
+  };
+
+  const manifestPath = path.join(previewDir, "manifest.json");
+  const tmpManifest = path.join(previewDir, `.manifest.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);
+  await writeFile(tmpManifest, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  await rename(tmpManifest, manifestPath);
+
+  return {
+    ...manifest,
+    previewDir,
+    manifestPath,
+    wasmPath: resolvedWasm,
+    timings,
+  };
+}

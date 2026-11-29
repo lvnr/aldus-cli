@@ -1,0 +1,80 @@
+{
+  "name": "@askaldus/cli",
+  "version": "0.2.1",
+  "description": "Work on your Aldus books in a local folder: sign in, pull, lay out pages locally, push, and make the book's files.",
+  "keywords": [
+    "aldus",
+    "books",
+    "publishing",
+    "self-publishing",
+    "cli"
+  ],
+  "homepage": "https://askaldus.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lvnr/aldus-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/lvnr/aldus-cli/issues"
+  },
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "aldus": "bin/aldus.mjs"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./lock": {
+      "types": "./dist/lock.d.ts",
+      "default": "./dist/lock.js"
+    },
+    "./auth": {
+      "types": "./dist/auth.d.ts",
+      "default": "./dist/auth.js"
+    },
+    "./api": {
+      "types": "./dist/api.d.ts",
+      "default": "./dist/api.js"
+    },
+    "./wasm": {
+      "types": "./dist/wasm.d.ts",
+      "default": "./dist/wasm.js"
+    },
+    "./commands": {
+      "types": "./dist/commands.d.ts",
+      "default": "./dist/commands.js"
+    },
+    "./oauth": {
+      "types": "./dist/oauth.d.ts",
+      "default": "./dist/oauth.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run build"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "author": "Levon Arakelyan",
+  "devDependencies": {
+    "@types/node": "20.19.43",
+    "typescript": "5.9.3",
+    "vitest": "4.1.9"
+  }
+}
