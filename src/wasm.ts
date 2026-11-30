@@ -12,6 +12,7 @@ import {
   readPageDesign,
   replayEdits,
 } from "./design.js";
+import { type AskAldusForFonts, familiesIn, familiesNotFound, fontCacheDir, libraryFacesOf, loadLibraryFonts, plainFontIssues, type StandIn, standInNote, type TypeLibrary } from "./fonts.js";
 import { sha256Hex } from "./lock.js";
 
 /** Matches `src/vision/engine/revision.ts` (`public/matenadar/<first 12>/matenadar.wasm`). */
@@ -245,9 +246,7 @@ export function wasmCachePath(
   return path.join(aldusHomeDir(env), "cache", "wasm", revision.slice(0, 12), "matenadar.wasm");
 }
 
-export function fontCacheDir(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(aldusHomeDir(env), "cache", "fonts");
-}
+export { fontCacheDir };
 
 /** Reads a cached font from `~/.aldus/cache/fonts/<sha256>`, verifying its hash. */
 export async function readCachedFont(
@@ -456,7 +455,7 @@ async function loadWorkspaceAndCachedFonts(
   docFontDirs: readonly string[],
   extraFontDirs: readonly string[],
   env: NodeJS.ProcessEnv,
-): Promise<{ loadedCount: number; cachedCount: number; buffers: Uint8Array[] }> {
+): Promise<{ loadedCount: number; cachedCount: number; buffers: Uint8Array[]; hashes: Set<string> }> {
   const seenHashes = new Set<string>();
   const buffers: Uint8Array[] = [];
   let cachedCount = 0;
@@ -504,7 +503,7 @@ async function loadWorkspaceAndCachedFonts(
     // Cache directory does not exist yet.
   }
 
-  return { loadedCount: buffers.length, cachedCount, buffers };
+  return { loadedCount: buffers.length, cachedCount, buffers, hashes: seenHashes };
 }
 
 export type PreviewPageEntry = {
@@ -529,6 +528,14 @@ export type PreviewManifest = {
   diagnostics: Issue[];
   facesUsed: FaceUsed[];
   missingFiles: string[];
+  /** The families the design names that are not drawn here, and why; empty when every one is. */
+  standIns?: StandIn[];
+  /** One plain note about them, to say once; null when the pages are drawn in the design's own typefaces. */
+  fontNote?: string | null;
+  /** The families whose font files were fetched for this build (Aldus's type library's, the author's own). */
+  fontsFetched?: string[];
+  /** Those of them that came from Aldus, signed in; the rest came from their public sources. */
+  fontsFromAldus?: string[];
 };
 
 export type BuildLocalPagesOptions = {
@@ -549,6 +556,10 @@ export type BuildLocalPagesOptions = {
   fetch?: typeof fetch;
   /** The book's trim in inches ("8.5x11"), for a design whose pages take it; the book's own settings otherwise. */
   trim?: string;
+  /** The type library whose faces are fetched for the families the design names; Aldus's own when unset. */
+  typeLibrary?: TypeLibrary;
+  /** Asks Aldus for the font files that have no public source (families kept for older books, the author's own fonts), when someone is signed in. */
+  aldusFonts?: AskAldusForFonts | null;
 };
 
 export type BuildLocalPagesResult = PreviewManifest & {
@@ -685,12 +696,52 @@ export async function buildLocalPages(
       // Ignore corrupt or unsupported font files in cache/workspace
     }
   }
+
+  // Aldus's type library: every face of each family the design names, as Aldus's own layout takes them.
+  // Signed in, also the author's own fonts in Aldus, for a family the folder's and the cache's files don't have.
+  const named = familiesIn(design.document);
+  const askedOfLibrary = new Set<string>();
+  const fontsFetched: string[] = [];
+  const fontsFromAldus: string[] = [];
+  const hadOf = new Set<string>();
+  const notHad = new Map<string, StandIn & { partial: boolean }>();
+  const addLibraryFonts = async (families: readonly string[]): Promise<boolean> => {
+    const held = options.aldusFonts ? new Set(engine.families().map((family) => family.toLowerCase())) : null;
+    const fresh = families.filter(
+      (family) => !askedOfLibrary.has(family.toLowerCase()) && (libraryFacesOf(family, options.typeLibrary) || (held && !held.has(family.trim().toLowerCase()))),
+    );
+    for (const family of fresh) askedOfLibrary.add(family.toLowerCase());
+    if (fresh.length === 0) return false;
+
+    const library = await loadLibraryFonts(fresh, { env, fetch: options.fetch, library: options.typeLibrary, aldus: options.aldusFonts, have: new Set(fontSet.hashes) });
+    let added = false;
+    for (const face of library.fonts) {
+      if (fontSet.hashes.has(face.sha256)) continue;
+      fontSet.hashes.add(face.sha256);
+      try {
+        engine.addFont(face.bytes);
+        added = true;
+      } catch {
+        // A file the engine can't read is left out; its family is then named as not drawn.
+      }
+    }
+    fontsFetched.push(...library.fetched);
+    fontsFromAldus.push(...library.fromAldus);
+    for (const key of library.had) hadOf.add(key);
+    for (const [key, item] of library.unavailable) notHad.set(key, item);
+    return added;
+  };
+  await addLibraryFonts(named);
   lap("assets");
 
-  let opened = engine.open(doc, options.check);
+  let opened!: Opened;
   let skippedEdits = 0;
+  const layOut = () => {
+    doc = design.document;
+    opened = engine.open(doc, options.check);
+    skippedEdits = 0;
 
-  if (design.edits.length > 0) {
+    if (design.edits.length === 0) return;
     // The edits kept on the design, replayed over its pages as Aldus replays them, then the document opened again as edited.
     try {
       skippedEdits = replayEdits(
@@ -715,7 +766,27 @@ export async function buildLocalPages(
       skippedEdits = design.edits.length;
       opened = engine.open(design.document, options.check);
     }
+  };
+
+  layOut();
+  // A family named where the first reading didn't look (a kept edit): fetched now, and the pages laid out again.
+  if (await addLibraryFonts(familiesNotFound(opened.diagnostics))) layOut();
+
+  // What the pages could not be drawn in: the families the engine found no font for, and those fetched only in part.
+  const namedAs = new Map(named.map((family) => [family.toLowerCase(), family]));
+  const standIns: StandIn[] = [];
+  const notFound = new Set(familiesNotFound(opened.diagnostics));
+  for (const key of notFound) {
+    const known = notHad.get(key);
+    const inLibrary = libraryFacesOf(key, options.typeLibrary)?.[0]?.family;
+    if (known) standIns.push({ family: known.family, why: known.why, ...(known.detail ? { detail: known.detail } : {}) });
+    else standIns.push({ family: inLibrary ?? namedAs.get(key) ?? key, why: inLibrary || hadOf.has(key) ? "mismatch" : "unknown" });
   }
+  for (const [key, item] of notHad) {
+    if (item.partial && !notFound.has(key)) standIns.push({ family: item.family, why: item.why, ...(item.detail ? { detail: item.detail } : {}) });
+  }
+  standIns.sort((a, b) => a.family.localeCompare(b.family));
+  const diagnostics = plainFontIssues(opened.diagnostics, standIns);
 
   const pageInfos = engine.pages();
   const spreads = engine.spreads();
@@ -772,9 +843,13 @@ export async function buildLocalPages(
     pages: previewPages,
     spreads,
     fingerprints,
-    diagnostics: opened.diagnostics,
+    diagnostics,
     facesUsed,
     missingFiles,
+    standIns,
+    fontNote: standInNote(standIns),
+    fontsFetched: [...new Set(fontsFetched)].sort(),
+    fontsFromAldus: [...new Set(fontsFromAldus)].sort(),
   };
 
   const manifestPath = path.join(previewDir, "manifest.json");

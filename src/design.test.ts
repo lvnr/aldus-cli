@@ -18,7 +18,9 @@ import {
   readPageDesign,
   replayEdits,
 } from "./design.js";
-import { buildLocalPages, MATENADAR_WASM_SHORT_REV } from "./wasm.js";
+import { sha256Hex } from "./lock.js";
+import { CLI_USER_AGENT } from "./version.js";
+import { buildLocalPages, fontCacheDir, MATENADAR_WASM_SHORT_REV } from "./wasm.js";
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -28,6 +30,11 @@ const WASM = [
   path.join(os.homedir(), ".aldus", "cache", "wasm", MATENADAR_WASM_SHORT_REV, "matenadar.wasm"),
   path.join(PKG_ROOT, "..", "platform", "public", "matenadar", MATENADAR_WASM_SHORT_REV, "matenadar.wasm"),
 ].find((candidate) => candidate && existsSync(candidate));
+
+/** A real open font no type library of this tool lists (Courier Prime), where this computer has it: `ALDUS_TEST_FONT_DIR`, or a platform checkout beside this one. */
+const FONT_DIR = [process.env.ALDUS_TEST_FONT_DIR ?? "", path.join(PKG_ROOT, "..", "platform", "public", "social", "fonts")].find(
+  (dir) => dir && existsSync(path.join(dir, "CourierPrime-Regular.ttf")) && existsSync(path.join(dir, "CourierPrime-Bold.ttf")),
+);
 
 /** Real books built page by page, where this computer has them (`ALDUS_TEST_BOOKS` names another folder). */
 // A folder of real pulled books to try (each `<book>/design/interior.json`), when one is given: none is assumed.
@@ -83,12 +90,28 @@ const pageBuilt = (extra: Record<string, unknown> = {}, edits: Edit[] = []) => (
   ...extra,
 });
 
-async function cli(argv: string[], cwd: string, env: NodeJS.ProcessEnv) {
+async function cli(argv: string[], cwd: string, env: NodeJS.ProcessEnv, fetchImpl?: typeof fetch) {
   let stdout = "";
   let stderr = "";
-  const code = await runCli(argv, { cwd, env, stdout: (chunk) => (stdout += chunk), stderr: (chunk) => (stderr += chunk) });
+  const code = await runCli(argv, { cwd, env, fetch: fetchImpl, stdout: (chunk) => (stdout += chunk), stderr: (chunk) => (stderr += chunk) });
   return { code, stdout, stderr };
 }
+
+/** A whole document set in Figtree, a face of Aldus's type library that this folder has no file of. */
+const inFigtree = () => ({
+  matenadar: "1",
+  meta: { title: "Shapes", lang: "en-US" },
+  design: {
+    fonts: { text: ["Figtree"] },
+    base: { font: "text", size: 14 },
+    styles: { body: {}, h1: { font: "text", size: 30, weight: 700 } },
+    masters: { page: { width: 612, height: 792, margins: { top: 54, bottom: 54, inside: 54, outside: 54 }, style: "body" } },
+  },
+  content: [
+    { type: "page", id: "p1", master: "page", elements: [{ type: "text", id: "t1", x: 54, y: 54, w: 400, h: 100, text: "Trace the moon", style: "h1" }] },
+    { type: "section", id: "s1", master: "page", flow: [{ type: "p", id: "a", text: "Hello shapes and moons." }] },
+  ],
+});
 
 describe("a design that holds its pages", () => {
   it("is known by its first kept edit, and by nothing else", () => {
@@ -228,7 +251,7 @@ describe("aldus pages build", () => {
     expect(message).toContain("The pages of a book written in chapters are laid out by Aldus from its chapters");
     expect(message).toContain("`aldus push`");
     expect(message).toContain("lay_out_pages, or the Pages room");
-    expect(message).toContain("With `aldus runner` running, that layout happens on this computer.");
+    expect(message).toContain("With `aldus runner` running, Aldus may do that layout on this computer.");
     expect(message).toContain('first kept edit sets every page (`{ "op": "set", "path": "/content", "value": [ …pages… ] }`)');
     // Nothing that tells the assistant to rebuild Aldus's layout here, or that only a whole document builds.
     expect(message).not.toMatch(/not laid out here|A whole page design \(a Matenadar document\) builds here\.$/);
@@ -304,6 +327,180 @@ describe("aldus pages build", () => {
       edits: [{ op: "set", id: "p2-box", path: "/fill", value: "#123456" }],
     });
     expect(await buildLocalPages(whole.dir, { dpi: 20, pages: [1], env: whole.env })).toMatchObject({ pageCount: 2, designKind: "whole", appliedEdits: 1, skippedEdits: 0 });
+  });
+
+  it.skipIf(!WASM)("never passes a stand-in typeface in silence: it names the family once, in text and in --json, and still lays the pages out", async () => {
+    const { dir, env } = await bookFolder(inFigtree());
+    const asked: string[] = [];
+    const offline: typeof fetch = async (input) => {
+      asked.push(String(input));
+      throw new TypeError("fetch failed");
+    };
+
+    const built = await buildLocalPages(dir, { dpi: 20, env, fetch: offline });
+    expect(built.pageCount).toBe(2);
+    // Figtree was asked for at its public address, with no sign-in; a place that can't be reached is not asked for every file.
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.length).toBeLessThan(7);
+    expect(asked.every((url) => /^https:\/\/raw\.githubusercontent\.com\/erikdkennedy\/figtree\/[0-9a-f]{40}\/fonts\/otf\/Figtree-/.test(url))).toBe(true);
+    expect(built.standIns).toEqual([{ family: "Figtree", why: "download", detail: "this computer could not reach raw.githubusercontent.com" }]);
+    expect(built.fontNote).toContain("These pages use a stand-in for Figtree: its font files could not be fetched");
+    expect(built.fontsFetched).toEqual([]);
+    // The engine's own lines about it are gone; one plain line stands for them.
+    expect(built.diagnostics.map((issue) => `${issue.severity} ${issue.code}: ${issue.message}`)).toEqual([
+      "warning missing-font: No font for Figtree here: its text is drawn in a stand-in.",
+    ]);
+
+    const said = await cli(["pages", "build", "--dpi", "20"], dir, env, offline);
+    expect(said.code).toBe(0);
+    expect(said.stdout).toContain("Laid out 2 pages from design/interior.json");
+    expect(said.stdout.split("These pages use a stand-in for Figtree").length - 1).toBe(1);
+    expect(said.stdout).toContain("Problems: 0 errors, 1 warning");
+    expect(said.stdout).not.toMatch(/no style names it|no font found|aldus login/);
+
+    const json = JSON.parse((await cli(["pages", "build", "--dpi", "20", "--json"], dir, env, offline)).stdout);
+    expect(json).toMatchObject({ ok: true, pageCount: 2, fontNote: built.fontNote, standIns: built.standIns });
+
+    // Looking at the pages says it too, for the whole preview and for one page.
+    const look = await cli(["look"], dir, env);
+    expect(look.stdout).toContain(built.fontNote);
+    expect(look.stdout).toContain("[warning] missing-font: No font for Figtree here");
+    expect((await cli(["look", "1"], dir, env)).stdout).toContain(built.fontNote);
+    expect(JSON.parse((await cli(["look", "--json"], dir, env)).stdout)).toMatchObject({ fontNote: built.fontNote, diagnostics: [{ code: "missing-font" }] });
+
+    // A name no font answers to is said as plainly, and is the design's to put right.
+    const odd = await bookFolder({ ...inFigtree(), design: { ...inFigtree().design, fonts: { text: ["Shapes Hand"] } } });
+    const unknown = await buildLocalPages(odd.dir, { dpi: 20, env: odd.env, fetch: offline });
+    expect(unknown.standIns).toEqual([{ family: "Shapes Hand", why: "unknown" }]);
+    expect(unknown.fontNote).toContain("it is not in Aldus's type library, and this folder has no font file for it");
+    expect(unknown.diagnostics).toMatchObject([{ severity: "error", code: "missing-font" }]);
+  });
+
+  /** The same document set in another family. */
+  const setIn = (family: string) => ({ ...inFigtree(), design: { ...inFigtree().design, fonts: { text: [family] } } });
+
+  /**
+   * Aldus and its file host, for a signed-in build: the font route answers `faces` for the families asked
+   * (or `status`), and the file host gives a signed link's bytes to this tool's own name only, as the real one does.
+   */
+  function fakeAldus(files: Record<string, Uint8Array>, options: { family?: string; status?: number } = {}) {
+    const questions: { families: string | null; book: string | null; authorization: string | null; agent: string | null }[] = [];
+    const fetched: string[] = [];
+    const server: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const headers = new Headers(init?.headers);
+
+      if (url.origin === "https://aldus.test" && url.pathname === "/api/cli/fonts") {
+        questions.push({ families: url.searchParams.get("families"), book: url.searchParams.get("book"), authorization: headers.get("authorization"), agent: headers.get("user-agent") });
+        if (options.status) return new Response("<html>No such page</html>", { status: options.status, headers: { "content-type": "text/html" } });
+        if (headers.get("authorization") !== "Bearer tok_test_123") return Response.json({ ok: false, error: "invalid_token", message: "Sign in again." }, { status: 401 });
+        const asked = new Set((url.searchParams.get("families") ?? "").split(",").map((name) => name.trim().toLowerCase()));
+        const faces = options.family && asked.has(options.family.toLowerCase())
+          ? Object.values(files).map((bytes) => ({ family: options.family, sha256: sha256Hex(bytes), bytes: bytes.length, url: `https://files.test/ws/ws_1/${sha256Hex(bytes)}?exp=1&sig=abc`, own: true }))
+          : [];
+        return Response.json({ ok: true, faces });
+      }
+      if (url.origin === "https://files.test") {
+        fetched.push(url.pathname);
+        const bytes = Object.values(files).find((item) => url.pathname.endsWith(sha256Hex(item)));
+        // The file host refuses a caller that doesn't say who it is, and wants no sign-in token: the link is the key.
+        if (headers.get("user-agent") !== CLI_USER_AGENT || headers.has("authorization") || !url.searchParams.get("sig")) return new Response("error code: 1010", { status: 403 });
+        return bytes ? new Response(new Uint8Array(bytes)) : new Response("no", { status: 404 });
+      }
+      throw new TypeError("fetch failed");
+    };
+    return { server, questions, fetched };
+  }
+
+  const SIGNED_IN = { ALDUS_TOKEN: "tok_test_123", ALDUS_API_URL: "https://aldus.test" };
+
+  it.skipIf(!WASM)("says to sign in for a family Aldus keeps for older books, when nobody is signed in", async () => {
+    const { dir, env } = await bookFolder(setIn("Lato"));
+    const aldus = fakeAldus({});
+
+    const json = JSON.parse((await cli(["pages", "build", "--dpi", "20", "--json"], dir, env, aldus.server)).stdout);
+    expect(json).toMatchObject({ ok: true, pageCount: 2, standIns: [{ family: "Lato", why: "sign_in" }], fontsFetched: [], fontsFromAldus: [] });
+    expect(json.fontNote).toBe(
+      "Sign in (`aldus login`) to draw Lato: Aldus has it, and this preview uses a stand-in. The pages Aldus lays out are drawn in the real typeface; only this preview is not.",
+    );
+    expect(json.diagnostics).toMatchObject([{ severity: "warning", code: "missing-font" }]);
+    // Nobody is signed in: Aldus is not asked.
+    expect(aldus.questions).toEqual([]);
+
+    // Signed in to an Aldus that can't give it now, the build still lays the pages out and says what happened.
+    const down = fakeAldus({}, { status: 503 });
+    const said = await cli(["pages", "build", "--dpi", "20"], dir, { ...env, ...SIGNED_IN }, down.server);
+    expect(said.code).toBe(0);
+    expect(said.stdout).toContain("These pages use a stand-in for Lato: its font files could not be fetched (Aldus answered 503). Build again in a little while.");
+    expect(said.stdout).not.toContain("aldus login");
+    expect(down.questions).toMatchObject([{ families: "Lato", authorization: "Bearer tok_test_123", agent: CLI_USER_AGENT }]);
+  });
+
+  it.skipIf(!WASM || !FONT_DIR)("draws an author's own font, signed in: fetched from Aldus once, checked, and kept for the builds after", async () => {
+    const files = {
+      regular: new Uint8Array(await readFile(path.join(FONT_DIR!, "CourierPrime-Regular.ttf"))),
+      bold: new Uint8Array(await readFile(path.join(FONT_DIR!, "CourierPrime-Bold.ttf"))),
+    };
+    const { dir, env } = await bookFolder(setIn("Courier Prime"));
+    // The folder is a book's: Aldus is asked for that book's fonts.
+    await mkdir(path.join(dir, ".aldus"), { recursive: true });
+    await writeFile(path.join(dir, ".aldus", "book.json"), JSON.stringify({ bookId: "book_1", apiUrl: "https://aldus.test", links: {}, engine: { matenadar: null }, savedAt: "2026-11-30T00:00:00.000Z" }));
+
+    // Nobody signed in: a stand-in, and the note says a sign-in would find a font added in Aldus.
+    const aldus = fakeAldus(files, { family: "Courier Prime" });
+    const unsigned = JSON.parse((await cli(["pages", "build", "--dpi", "20", "--json"], dir, env, aldus.server)).stdout);
+    expect(unsigned).toMatchObject({ standIns: [{ family: "Courier Prime", why: "unknown" }], fontsFromAldus: [] });
+    expect(unsigned.fontNote).toContain("or sign in (`aldus login`) if you added it in Aldus");
+    expect(aldus.questions).toEqual([]);
+
+    // Signed in: the pages are drawn in the font itself.
+    const said = await cli(["pages", "build", "--dpi", "20"], dir, { ...env, ...SIGNED_IN }, aldus.server);
+    expect(said.code).toBe(0);
+    expect(said.stdout).toContain("Fetched the font files of Courier Prime from Aldus; they are kept on this computer.");
+    expect(said.stdout).toContain("Problems: 0 errors, 0 warnings");
+    expect(said.stdout).not.toMatch(/stand-in|public sources/);
+    expect(aldus.questions).toEqual([{ families: "Courier Prime", book: "book_1", authorization: "Bearer tok_test_123", agent: CLI_USER_AGENT }]);
+    expect(aldus.fetched.sort()).toEqual(Object.values(files).map((bytes) => `/ws/ws_1/${sha256Hex(bytes)}`).sort());
+    expect(new Uint8Array(await readFile(path.join(fontCacheDir(env), sha256Hex(files.regular))))).toEqual(files.regular);
+    const look = JSON.parse((await cli(["look", "--json"], dir, env)).stdout);
+    expect(look.fontNote).toBeUndefined();
+    expect(look.diagnostics).toEqual([]);
+
+    // The next build holds the family: Aldus is not asked again, signed in or not, online or not.
+    const again = JSON.parse((await cli(["pages", "build", "--dpi", "20", "--json"], dir, { ...env, ...SIGNED_IN }, aldus.server)).stdout);
+    expect(again).toMatchObject({ standIns: [], fontNote: null, fontsFetched: [], fontsFromAldus: [] });
+    expect([...new Set((again.facesUsed as { family: string }[]).map((face) => face.family))]).toEqual(["Courier Prime"]);
+    expect(aldus.questions).toHaveLength(1);
+    const offline = await buildLocalPages(dir, { dpi: 20, env, fetch: async () => { throw new TypeError("fetch failed"); } });
+    expect(offline).toMatchObject({ standIns: [], fontNote: null, fingerprints: again.fingerprints });
+
+    // On another computer, signed in to an Aldus that has no such font: said so, with where to add it.
+    const other = await bookFolder(setIn("Courier Prime"));
+    const none = fakeAldus(files);
+    const absent = JSON.parse((await cli(["pages", "build", "--dpi", "20", "--json"], other.dir, { ...other.env, ...SIGNED_IN }, none.server)).stdout);
+    expect(absent).toMatchObject({ ok: true, pageCount: 2, standIns: [{ family: "Courier Prime", why: "not_in_aldus" }] });
+    expect(absent.fontNote).toContain("add it in Aldus (Settings → Fonts) or put its files in this folder's fonts/");
+    expect(absent.diagnostics).toMatchObject([{ severity: "error", code: "missing-font" }]);
+    expect(none.questions).toMatchObject([{ families: "Courier Prime", book: null }]);
+
+    // An older Aldus has no such route (it answers 404): the build goes on, and never says Aldus has no such font.
+    const older = fakeAldus(files, { status: 404 });
+    const old = JSON.parse((await cli(["pages", "build", "--dpi", "20", "--json"], other.dir, { ...other.env, ...SIGNED_IN }, older.server)).stdout);
+    expect(old).toMatchObject({ ok: true, standIns: [{ family: "Courier Prime", why: "unknown", detail: "Aldus does not give font files to this tool yet" }] });
+    expect(old.fontNote).toContain("Aldus could not be asked for your own fonts (Aldus does not give font files to this tool yet)");
+    expect(old.fontNote).not.toMatch(/aldus login|doesn't have/);
+  });
+
+  // Asks the real public font sources: run with ALDUS_TEST_NETWORK=1.
+  it.skipIf(!WASM || !process.env.ALDUS_TEST_NETWORK)("draws Figtree itself with no sign-in, fetched once from its public source", async () => {
+    const { dir, env } = await bookFolder(inFigtree());
+
+    const built = await buildLocalPages(dir, { dpi: 20, env });
+    expect(built).toMatchObject({ pageCount: 2, standIns: [], fontNote: null, fontsFetched: ["Figtree"], diagnostics: [] });
+    expect([...new Set(built.facesUsed.map((face) => face.family))]).toEqual(["Figtree"]);
+
+    const again = await buildLocalPages(dir, { dpi: 20, env, fetch: async () => { throw new TypeError("fetch failed"); } });
+    expect(again).toMatchObject({ standIns: [], fontNote: null, fontsFetched: [], fingerprints: built.fingerprints });
   });
 
   for (const book of REAL_BOOKS) {

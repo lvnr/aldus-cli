@@ -200,6 +200,9 @@ export type CliMe = {
   bookId?: string | null;
 };
 
+/** A face Aldus has of a family asked for (`GET /api/cli/fonts`): its type library's, or one of the author's own (`own`). */
+export type CliFontFace = { family: string; sha256: string; url: string; bytes?: number; own?: boolean };
+
 /** What Aldus answers `aldus runner`'s hello: who it serves, what to run, and how often to speak. */
 export type RunnerHello = {
   ok: true;
@@ -684,6 +687,20 @@ export class AldusApiClient {
   async getMe(): Promise<CliMe> {
     const { data } = await this.requestJson<CliMe>("/api/cli/me");
     return data;
+  }
+
+  /**
+   * The faces Aldus has of these families (at most 40 a call): its type library's and the
+   * author's own fonts, each with a short-lived link to its file (`GET /api/cli/fonts`). With
+   * a book, the own fonts are its workspace's, as its pages are laid out with them.
+   */
+  async getFonts(families: readonly string[], bookId?: string | null, signal?: AbortSignal): Promise<CliFontFace[]> {
+    const query = new URLSearchParams({ families: families.join(",") });
+    if (bookId) query.set("book", bookId);
+    const { data } = await this.requestJson<{ faces?: unknown } | null>(`/api/cli/fonts?${query.toString()}`, { signal: signal ?? AbortSignal.timeout(15_000) });
+    // Anything but the route's own answer (a page from something in between) is no answer: never "Aldus has none".
+    if (!data || typeof data !== "object" || !Array.isArray(data.faces)) throw new AldusApiError("Aldus did not answer with its fonts.", 502, data);
+    return data.faces as CliFontFace[];
   }
 
   private async runnerPost<T>(route: string, body: unknown, init: { okStatuses?: number[]; signal?: AbortSignal } = {}): Promise<T> {

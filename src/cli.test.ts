@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,7 +12,7 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = path.resolve(PKG_ROOT, "..", "..");
 
-import { NO_LEAK_RULE } from "./agents.js";
+import { agentsMarkdown, NO_LEAK_RULE } from "./agents.js";
 import {
   AldusApiClient,
   type BuildKind,
@@ -881,8 +881,13 @@ describe("@askaldus/cli local-first workflow", () => {
     };
     await writeFile(path.join(dir, "design", "interior.json"), JSON.stringify(doc, null, 2), "utf8");
 
+    // The fonts are in the folder: nothing is asked of the internet.
+    const offline: typeof fetch = async () => {
+      throw new TypeError("fetch failed");
+    };
+
     // Direct API test
-    const built = await buildLocalPages(dir, { dpi: 96, format: "both", env });
+    const built = await buildLocalPages(dir, { dpi: 96, format: "both", env, fetch: offline });
     expect(built.pageCount).toBeGreaterThanOrEqual(1);
     expect(built.fingerprints).toHaveLength(built.pageCount);
     expect(built.fingerprints[0]).toBeTruthy();
@@ -902,7 +907,7 @@ describe("@askaldus/cli local-first workflow", () => {
     expect(existsSync(path.join(fontCacheDir(env), cachedShaA))).toBe(true);
 
     // Verify `aldus pages build` and `aldus look 1` CLI commands
-    const cliBuild = await execCli(["pages", "build", "--dpi", "72", "--json"], { cwd: dir, env });
+    const cliBuild = await execCli(["pages", "build", "--dpi", "72", "--json"], { cwd: dir, env, fetch: offline });
     expect(cliBuild.code).toBe(0);
     const cliBuildJson = JSON.parse(cliBuild.stdout);
     expect(cliBuildJson.pageCount).toBe(built.pageCount);
@@ -1397,5 +1402,117 @@ describe("@askaldus/cli layout engine", () => {
       resolveWasmPath({ revision: otherRevision, wasmUrl: "https://app.aldus.test/x.wasm", sha256: "0".repeat(64), env, cwd, fetch: async () => new Response(bytes.slice()) }),
     ).rejects.toThrow(/damaged/);
     expect(existsSync(wasmCachePath(otherRevision, env))).toBe(false);
+  });
+});
+
+describe("@askaldus/cli without a sign-in, and what it says of itself (30 Nov)", () => {
+  it("prints the version for --version and -v, and help for a bare command or --help", async () => {
+    const dir = await makeTempDir();
+    const env = { ALDUS_HOME: await makeTempDir("aldus-home-") };
+
+    for (const flag of ["--version", "-v", "-V"]) {
+      const said = await execCli([flag], { cwd: dir, env });
+      expect(said.code, flag).toBe(0);
+      expect(said.stdout.trim(), flag).toMatch(new RegExp(`^@askaldus/cli v${CLI_VERSION.replace(/\./g, "\\.")} \\(layout engine `));
+      expect(said.stdout, flag).not.toContain("Usage:");
+    }
+    expect(JSON.parse((await execCli(["--version", "--json"], { cwd: dir, env })).stdout)).toMatchObject({ name: "@askaldus/cli", version: CLI_VERSION });
+
+    for (const argv of [[], ["--help"], ["help"], ["--help", "--version"]]) {
+      const help = await execCli(argv, { cwd: dir, env });
+      expect(help.code).toBe(0);
+      expect(help.stdout).toContain("Usage:");
+    }
+    expect((await execCli(["--help"], { cwd: dir, env })).stdout).toContain("(also --version, -v)");
+  });
+
+  it("init checks the sign-in before it makes anything: no folder is left behind", async () => {
+    const cwd = await makeTempDir();
+    const env = { ALDUS_HOME: await makeTempDir("aldus-home-") };
+    const server = createMockAldusServer({ initialFiles: { "manuscript/ch01.md": { content: "# One\n", contentType: "text/markdown" } } });
+
+    const unsigned = await execCli(["init", server.bookId, "--dir", "my-book/copy", "--api", server.apiUrl], { cwd, env, fetch: server.fetch });
+    expect(unsigned.code).toBe(1);
+    expect(unsigned.stderr).toContain("You're not signed in to Aldus: run `aldus login` first (it opens the browser and needs the author's click).");
+    expect(unsigned.stderr).toContain("On unattended work, work on the book through Aldus's connector instead of a local copy.");
+    expect(readdirSync(cwd)).toEqual([]);
+
+    const asJson = await execCli(["init", server.bookId, "--dir", "my-book", "--api", server.apiUrl, "--json"], { cwd, env, fetch: server.fetch });
+    expect(JSON.parse(asJson.stdout)).toMatchObject({ ok: false, error: "not_signed_in" });
+    expect(readdirSync(cwd)).toEqual([]);
+
+    // A book that isn't there, or a file that arrives damaged, leaves nothing either: both are known before the folder is made.
+    const signedIn = { ...env, ALDUS_TOKEN: "tok_test_123" };
+    const noBook = await execCli(["init", "book_missing", "--dir", "my-book", "--api", server.apiUrl], { cwd, env: signedIn, fetch: server.fetch });
+    expect(noBook.code).toBe(1);
+    server.setCorruptDownloadPath("manuscript/ch01.md");
+    const damaged = await execCli(["init", server.bookId, "--dir", "my-book", "--api", server.apiUrl], { cwd, env: signedIn, fetch: server.fetch });
+    expect(damaged.code).toBe(1);
+    expect(readdirSync(cwd)).toEqual([]);
+  });
+
+  it("init takes away what it made when it can't finish, and nothing that was there before", async () => {
+    const cwd = await makeTempDir();
+    const env = { ALDUS_HOME: await makeTempDir("aldus-home-"), ALDUS_TOKEN: "tok_test_123" };
+    // The second file can't be written (its path leaves the folder), after the first one was.
+    const server = createMockAldusServer({
+      initialFiles: {
+        "manuscript/ch01.md": { content: "# One\n", contentType: "text/markdown" },
+        "manuscript/../../outside.md": { content: "no\n", contentType: "text/markdown" },
+      },
+    });
+
+    const fresh = await execCli(["init", server.bookId, "--dir", "new/book", "--api", server.apiUrl], { cwd, env, fetch: server.fetch });
+    expect(fresh.code).toBe(1);
+    expect(fresh.stderr).toContain("Refusing to write unsafe relative path");
+    expect(readdirSync(cwd)).toEqual([]);
+
+    // In a folder that was already there, the author's own files stay and only init's are removed.
+    await mkdir(path.join(cwd, "mine", "notes"), { recursive: true });
+    await writeFile(path.join(cwd, "mine", "notes", "ideas.md"), "keep me\n");
+    const held = await execCli(["init", server.bookId, "--dir", "mine", "--api", server.apiUrl], { cwd, env, fetch: server.fetch });
+    expect(held.code).toBe(1);
+    expect(readdirSync(path.join(cwd, "mine"))).toEqual(["notes"]);
+    expect(await readFile(path.join(cwd, "mine", "notes", "ideas.md"), "utf8")).toBe("keep me\n");
+    expect(existsSync(path.join(cwd, "outside.md"))).toBe(false);
+  });
+
+  it("runner tells an unsigned assistant to carry on without it, in text and in --json", async () => {
+    const dir = await makeTempDir();
+    const env = { ALDUS_HOME: await makeTempDir("aldus-home-") };
+    const never: typeof fetch = async (input) => {
+      throw new Error(`nothing should be asked of ${String(input)}`);
+    };
+
+    const said = await execCli(["runner"], { cwd: dir, env, fetch: never });
+    expect(said.code).toBe(1);
+    expect(said.stdout).toBe("");
+    const message = said.stderr.trim();
+    expect(message).toBe(
+      "You're not signed in to Aldus: run `aldus login` first (it opens the browser and needs the author's click). On unattended work, carry on without the runner: Aldus's own machine does the work.",
+    );
+
+    const asJson = await execCli(["runner", "--json"], { cwd: dir, env, fetch: never });
+    expect(asJson.code).toBe(1);
+    expect(JSON.parse(asJson.stdout)).toEqual({ ok: false, error: "not_signed_in", message });
+  });
+
+  it("promises of the runner only what is true: quick for looks and small layouts, and Aldus chooses", async () => {
+    const dir = await makeTempDir();
+    const help = (await execCli(["--help"], { cwd: dir })).stdout;
+    const links = { book: "b", write: "w", pages: "p", pictures: "i", cover: "c", listing: "l", publish: "u" };
+    const rules = agentsMarkdown({ bookId: "book_1", links });
+    const readme = await readFile(path.join(PKG_ROOT, "README.md"), "utf8");
+
+    expect(help).toContain("Let Aldus use this computer for its heavy work (looks, cover pictures, layouts) when that is quicker");
+    expect(rules).toContain("looks at pages, cover pictures and small layouts take seconds here");
+    expect(rules).toContain("stays on\n   Aldus's own machine when sending them from here would take longer");
+    expect(rules).toContain("carry on without it: sign-in needs the author's click");
+    expect(readme).toContain("Aldus chooses by itself.");
+    for (const text of [help, rules, readme]) {
+      // Not every layout or build runs here, and not all of them take seconds.
+      expect(text).not.toMatch(/making the files\), in seconds|your computer does\s+that work instead|that happens on this computer|print files\) until Ctrl-C/);
+      expect(text).not.toMatch(/\bMac\b/);
+    }
   });
 });

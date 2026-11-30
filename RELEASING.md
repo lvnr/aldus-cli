@@ -13,6 +13,11 @@ Publishing uses npm trusted publishing (OIDC), not a token: on npmjs.com the
 `@askaldus/cli` package trusts GitHub Actions in repository `lvnr/aldus-cli`,
 workflow file `publish.yml`. There is no `NPM_TOKEN` secret.
 
+`src/type-library.ts` lists Aldus's type library (each face's SHA-256 and its
+public source), so `aldus pages build` draws the same files. When the platform's
+library changes (`machine/fonts.json`), write it again from a platform checkout
+and release: `node scripts/type-library.mjs ../platform`.
+
 To publish by hand: Actions → "Publish @askaldus/cli" → Run workflow.
 
 This repository is public, so its Actions minutes are free. Until 28 Nov 2026

@@ -31,6 +31,7 @@ import {
 } from "./auth.js";
 import { parseTrim, SETTINGS_REL_PATH } from "./design.js";
 import { seedFileCache } from "./file-cache.js";
+import { aldusFontsFrom } from "./fonts.js";
 import {
   extractRequiredRefsDetailed,
   findMissingRefs,
@@ -291,6 +292,7 @@ function runnerLine(runners: readonly RunnerState[]): string {
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const listOf = (names: readonly string[]) => (names.length <= 1 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`);
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "";
@@ -329,12 +331,12 @@ Usage:
   aldus pull [--force]                            Bring in the latest version from Aldus
   aldus status [--check-clean]                    Show what isn't sent to Aldus yet (--check-clean: fail if anything)
   aldus push [-m <message>]                       Send your changes to Aldus, all at once
-  aldus pages build [--pages 1-12] [--dpi <n>]    Lay out the pages here, at no cost (--trim 8.5x11: the book's trim, when the folder doesn't say)
+  aldus pages build [--pages 1-12] [--dpi <n>]    Lay out the pages here, at no cost and with no sign-in (--trim 8.5x11: the book's trim, when the folder doesn't say)
   aldus look [page]                               Show the laid-out pages (or one page) and any problems
   aldus files make [--format print|ebook|cover|all]  Have Aldus make the book's files, and wait for them
-  aldus runner [--quiet] [--once]                 Have this computer do Aldus's heavy work (layouts, page pictures, print files) until Ctrl-C
+  aldus runner [--quiet] [--once]                 Let Aldus use this computer for its heavy work (looks, cover pictures, layouts) when that is quicker, until Ctrl-C
   aldus runner --status | --stop                  Say whether a runner is running on this computer, or stop it
-  aldus version                                   Show the version
+  aldus version                                   Show the version (also --version, -v)
 
 Every command takes --json. In CI, set ALDUS_TOKEN instead of signing in.`;
 
@@ -356,6 +358,7 @@ const HELP_JSON = {
     "runner --status",
     "runner --stop",
     "version",
+    "--version",
   ],
   env: {
     ALDUS_TOKEN: "a bearer token for CI",
@@ -364,6 +367,13 @@ const HELP_JSON = {
     ALDUS_RUNNER_NATIVE_FROM: "a package.json whose node_modules holds sharp and @resvg/resvg-js for `aldus runner` (this tool's own by default)",
   },
 };
+
+/** An assistant working alone can't sign in (it needs the author's click), so each answer says how the work goes on without it. */
+const SIGN_IN_NEEDS_AUTHOR = "(it opens the browser and needs the author's click)";
+const INIT_NOT_SIGNED_IN = `You're not signed in to Aldus: run \`aldus login\` first ${SIGN_IN_NEEDS_AUTHOR}. On unattended work, work on the book through Aldus's connector instead of a local copy.`;
+const RUNNER_WITHOUT_SIGN_IN = `${SIGN_IN_NEEDS_AUTHOR}. On unattended work, carry on without the runner: Aldus's own machine does the work.`;
+const RUNNER_NOT_SIGNED_IN = `You're not signed in to Aldus: run \`aldus login\` first ${RUNNER_WITHOUT_SIGN_IN}`;
+const RUNNER_SIGN_IN_ENDED = `Your sign-in to Aldus has ended: run \`aldus login\` again ${RUNNER_WITHOUT_SIGN_IN}`;
 
 async function cmdInit(args: ParsedArgs, ctx: Ctx): Promise<number> {
   const jsonMode = boolFlag(args.flags, "json");
@@ -374,12 +384,11 @@ async function cmdInit(args: ParsedArgs, ctx: Ctx): Promise<number> {
   }
 
   const dir = targetDir(ctx, args.flags);
-  await mkdir(dir, { recursive: true });
 
+  // Sign-in, the book and its files are checked before anything is made here.
   const { api, auth } = await apiFor(ctx, stringFlag(args.flags, "api"));
   if (!auth.token) {
-    const message = "You're not signed in to Aldus. Run `aldus login` first.";
-    emitErr(ctx, jsonMode, { ok: false, error: "not_signed_in", message }, message);
+    emitErr(ctx, jsonMode, { ok: false, error: "not_signed_in", message: INIT_NOT_SIGNED_IN }, INIT_NOT_SIGNED_IN);
     return 1;
   }
 
@@ -398,18 +407,6 @@ async function cmdInit(args: ParsedArgs, ctx: Ctx): Promise<number> {
   }
 
   const lockFiles: Record<string, LockFileEntry> = {};
-  for (const entry of entries) {
-    const bytes = downloaded.get(entry.path)!;
-    const mtimeMs = await writeWorkspaceFile(dir, entry.path, bytes);
-    lockFiles[entry.path] = {
-      sha256: entry.sha256,
-      bytes: entry.bytes,
-      contentType: entry.contentType,
-      storageId: entry.storageId,
-      mtimeMs,
-    };
-  }
-
   const resolvedBookId = checkpoint.bookId ?? bookId;
   const lock: LockFile = {
     schemaVersion: 1,
@@ -420,11 +417,48 @@ async function cmdInit(args: ParsedArgs, ctx: Ctx): Promise<number> {
     lastSyncedAt: ctx.now().toISOString(),
     files: lockFiles,
   };
-  await writeLock(dir, lock);
-  const meta = await saveBookMeta(dir, checkpoint, resolvedBookId, auth.apiUrl, ctx.now());
-  await saveBookSettings(dir, checkpoint, api);
-  await seedRunnerFiles(ctx, dir, lock.workspaceId, lockFiles);
-  const agentFiles = await writeAgentFiles(dir, { bookId: resolvedBookId, links: meta.links });
+  let meta: BookMeta;
+  let agentFiles: string[];
+
+  // The first folder made now (none when the folder was already there), and the files this init adds to a folder that was.
+  const madeDir = await mkdir(dir, { recursive: true });
+  const added: string[] = [];
+  const noteNew = (relPath: string) => {
+    // The first part of the path that isn't here yet: a new folder is noted whole.
+    const parts = relPath.split("/");
+    for (let depth = 1; depth <= parts.length; depth += 1) {
+      if (existsSync(path.join(dir, ...parts.slice(0, depth)))) continue;
+      added.push(parts.slice(0, depth).join("/"));
+      return;
+    }
+  };
+
+  try {
+    for (const entry of entries) {
+      const bytes = downloaded.get(entry.path)!;
+      noteNew(entry.path);
+      const mtimeMs = await writeWorkspaceFile(dir, entry.path, bytes);
+      lockFiles[entry.path] = {
+        sha256: entry.sha256,
+        bytes: entry.bytes,
+        contentType: entry.contentType,
+        storageId: entry.storageId,
+        mtimeMs,
+      };
+    }
+
+    for (const name of [LOCK_DIR, "AGENTS.md", "CLAUDE.md"]) noteNew(name);
+    await writeLock(dir, lock);
+    meta = await saveBookMeta(dir, checkpoint, resolvedBookId, auth.apiUrl, ctx.now());
+    await saveBookSettings(dir, checkpoint, api);
+    await seedRunnerFiles(ctx, dir, lock.workspaceId, lockFiles);
+    agentFiles = await writeAgentFiles(dir, { bookId: resolvedBookId, links: meta.links });
+  } catch (error) {
+    // A copy that could not be finished is taken away again: the folder itself when init made it, else only what init added to it.
+    if (madeDir) await rm(madeDir, { recursive: true, force: true }).catch(() => undefined);
+    else for (const relPath of added) await rm(path.join(dir, ...relPath.split("/")), { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
 
   emitOut(
     ctx,
@@ -895,11 +929,7 @@ async function cmdPagesBuild(args: ParsedArgs, ctx: Ctx): Promise<number> {
   const fontDir = stringFlag(args.flags, "font-dir");
   const lock = await readLock(dir).catch(() => null);
   const meta = await readBookMeta(dir);
-  const auth = await resolveAuth({
-    apiUrl: stringFlag(args.flags, "api") ?? lock?.apiUrl,
-    env: ctx.env,
-    now: ctx.now(),
-  });
+  const { api, auth } = await apiFor(ctx, stringFlag(args.flags, "api") ?? lock?.apiUrl);
   const result = await buildLocalPages(dir, {
     doc: stringFlag(args.flags, "doc"),
     dpi,
@@ -914,8 +944,12 @@ async function cmdPagesBuild(args: ParsedArgs, ctx: Ctx): Promise<number> {
     engine: meta?.engine?.matenadar ?? null,
     env: ctx.env,
     fetch: ctx.fetch,
+    // Signed in, Aldus is asked for the font files that have no public source: the families kept for older books, and the author's own.
+    aldusFonts: auth.token ? aldusFontsFrom(api, lock?.bookId ?? meta?.bookId ?? null) : null,
   });
 
+  const fromAldus = result.fontsFromAldus ?? [];
+  const fromPublic = (result.fontsFetched ?? []).filter((family) => !fromAldus.includes(family));
   const errors = result.diagnostics.filter((d) => d.severity === "error").length;
   const warnings = result.diagnostics.filter((d) => d.severity === "warning").length;
 
@@ -925,6 +959,9 @@ async function cmdPagesBuild(args: ParsedArgs, ctx: Ctx): Promise<number> {
     { ok: true, ...result, ...(meta ? { links: meta.links } : {}) },
     [
       `Laid out ${plural(result.pageCount, "page")} from ${result.doc} into ${path.relative(dir, result.previewDir) || result.previewDir}.`,
+      ...(fromAldus.length > 0 ? [`Fetched the font files of ${listOf(fromAldus)} from Aldus; they are kept on this computer.`] : []),
+      ...(fromPublic.length > 0 ? [`Fetched the font files of ${listOf(fromPublic)} (Aldus's type library) from their public sources; they are kept on this computer.`] : []),
+      ...(result.fontNote ? [result.fontNote] : []),
       `Problems: ${plural(errors, "error")}, ${plural(warnings, "warning")}${errors + warnings > 0 ? " (see `aldus look`)" : ""}.`,
       ...(result.skippedEdits > 0
         ? [`${plural(result.skippedEdits, "edit")} kept on the design could not be applied here and ${result.skippedEdits === 1 ? "was" : "were"} left out.`]
@@ -993,6 +1030,7 @@ async function cmdLook(args: ParsedArgs, ctx: Ctx): Promise<number> {
         pngPath,
         svgPath,
         diagnostics: pageDiagnostics,
+        ...(manifest.fontNote ? { fontNote: manifest.fontNote } : {}),
       },
       [
         `Page ${entry.page} (label: ${entry.label}, ${entry.side})`,
@@ -1000,6 +1038,7 @@ async function cmdLook(args: ParsedArgs, ctx: Ctx): Promise<number> {
         ...(svgPath ? [`SVG: ${svgPath}`] : []),
         `Trim: ${entry.trim.w} x ${entry.trim.h} pt`,
         `Fingerprint: ${entry.fingerprint}`,
+        ...(manifest.fontNote ? [manifest.fontNote] : []),
         ...(pageDiagnostics.length > 0
           ? [`Diagnostics (${pageDiagnostics.length}):`, ...pageDiagnostics.map((d) => `  [${d.severity}] ${d.code}: ${d.message}`)]
           : []),
@@ -1023,10 +1062,19 @@ async function cmdLook(args: ParsedArgs, ctx: Ctx): Promise<number> {
       builtAt: manifest.builtAt,
       pageCount: manifest.pageCount,
       pages: pagesWithAbs,
+      diagnostics: manifest.diagnostics ?? [],
+      ...(manifest.fontNote ? { fontNote: manifest.fontNote } : {}),
     },
     [
       `Preview (${manifest.doc}, ${manifest.pageCount} pages, built ${manifest.builtAt}):`,
       ...pagesWithAbs.map((p) => `  Page ${p.page} (${p.side}): ${p.pngPath ?? p.svgPath ?? "(not rendered)"} [${p.fingerprint.slice(0, 12)}]`),
+      ...(manifest.fontNote ? [manifest.fontNote] : []),
+      ...((manifest.diagnostics ?? []).length > 0
+        ? [
+            `Problems (${manifest.diagnostics.length}):`,
+            ...manifest.diagnostics.map((d) => `  [${d.severity}] ${typeof d.page === "number" ? `p.${d.page} ` : ""}${d.code}: ${d.message}`),
+          ]
+        : []),
     ].join("\n"),
   );
   return 0;
@@ -1262,8 +1310,7 @@ async function cmdRunner(args: ParsedArgs, ctx: Ctx): Promise<number> {
 
   const { api, auth } = await apiFor(ctx, apiFlag);
   if (!auth.token) {
-    const message = "You're not signed in to Aldus. Run `aldus login` first.";
-    emitErr(ctx, jsonMode, { ok: false, error: "not_signed_in", message }, message);
+    emitErr(ctx, jsonMode, { ok: false, error: "not_signed_in", message: RUNNER_NOT_SIGNED_IN }, RUNNER_NOT_SIGNED_IN);
     return 1;
   }
 
@@ -1303,6 +1350,11 @@ async function cmdRunner(args: ParsedArgs, ctx: Ctx): Promise<number> {
       once: boolFlag(args.flags, "once"),
       parallel,
     });
+  } catch (error) {
+    // A sign-in that has ended leaves an assistant where no sign-in does: the same advice.
+    if (!(error instanceof AldusApiError) || error.status !== 401) throw error;
+    emitErr(ctx, jsonMode, { ok: false, error: "not_signed_in", message: RUNNER_SIGN_IN_ENDED }, RUNNER_SIGN_IN_ENDED);
+    return 1;
   } finally {
     ctx.signal?.removeEventListener("abort", onSignal);
     process.removeListener("SIGINT", onSignal);
@@ -1463,13 +1515,16 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
   const jsonMode = boolFlag(args.flags, "json");
   const cmd = args.positionals[0];
 
-  if (!cmd || cmd === "help" || boolFlag(args.flags, "help", "h")) {
-    emitOut(ctx, jsonMode, { ok: true, ...HELP_JSON }, HELP_TEXT);
-    return 0;
+  const wantsHelp = cmd === "help" || boolFlag(args.flags, "help", "h");
+
+  // `aldus --version` names no command: asked before the help that an empty command gets.
+  if (!wantsHelp && (cmd === "version" || boolFlag(args.flags, "version", "v", "V"))) {
+    return cmdVersion(args, ctx);
   }
 
-  if (cmd === "version" || boolFlag(args.flags, "version", "v")) {
-    return cmdVersion(args, ctx);
+  if (!cmd || wantsHelp) {
+    emitOut(ctx, jsonMode, { ok: true, ...HELP_JSON }, HELP_TEXT);
+    return 0;
   }
 
   try {

@@ -5,6 +5,7 @@ export * from "./api.js";
 export * from "./oauth.js";
 export * from "./agents.js";
 export * from "./wasm.js";
+export * from "./fonts.js";
 export * from "./design.js";
 export * from "./file-cache.js";
 export * from "./bridge.js";

@@ -39,7 +39,7 @@ In CI, set `ALDUS_TOKEN` instead of signing in.
 aldus init <book id> --dir my-book   # make a local copy of the book
 cd my-book
 aldus pull                           # bring in the latest version
-aldus pages build                    # lay out the pages here, at no cost (designs that hold their pages)
+aldus pages build                    # lay out the pages here, at no cost and with no sign-in
 aldus look 12                        # see page 12 and any problems
 aldus status                         # what isn't sent to Aldus yet
 aldus push -m "Tightened chapter 3"  # send your changes, all at once
@@ -68,8 +68,28 @@ pages; one that no longer fits is left out and counted (`skippedEdits`).
 
 The pages of a book written in chapters (most prose books) are laid out by
 Aldus from its chapters: push, then lay the pages out in Aldus's Pages room. It
-is free and uses no AI, and with `aldus runner` running it happens on your
-computer.
+is free and uses no AI.
+
+### Typefaces
+
+Aldus draws a book's pages with the open typefaces of its type library, and
+`aldus pages build` draws them with the same files: it fetches the ones a
+design names from their makers' public repositories (no sign-in), checks each
+file against the hash Aldus pins, and keeps it in `~/.aldus/cache`.
+
+Two kinds of typefaces have no public source: the few families Aldus keeps for
+older books (Lato, Vollkorn and others), and the fonts you added yourself in
+Aldus (Settings → Fonts). When you are signed in (`aldus login`), the build
+asks Aldus for those first, checks each file's hash and keeps it on this
+computer, so later builds need no sign-in. Without a sign-in, a font of your
+own goes in the book folder's `fonts/` (or name its folder with `--font-dir`).
+
+When a typeface can't be drawn here (the computer is offline, the name matches
+nothing, or Aldus has it and nobody is signed in), the pages are still laid out
+and the build says so once, in plain words and in `--json` (`fontNote`,
+`standIns`): those pages show a stand-in, and the note says what would draw the
+real typeface. `fontsFetched` names the families fetched for the build, and
+`fontsFromAldus` those of them that came from Aldus.
 
 A push sends everything together or nothing. If the book points to a picture
 that isn't in the folder, nothing is sent until it's there, so Aldus never shows
@@ -84,7 +104,7 @@ aldus files make --format ebook   # just one
 
 It waits until Aldus has made them and prints their links.
 
-## Let this computer do the heavy work
+## Let Aldus use this computer for heavy work
 
 ```sh
 aldus runner            # start; leave it running, stop it with Ctrl-C
@@ -94,8 +114,16 @@ aldus runner --stop     # stop it from another terminal
 
 Aldus's heavy work (laying out a book's pages, drawing its page and cover
 pictures, making the print file, checking a PDF) normally runs on a small
-machine in Aldus's cloud. While `aldus runner` is running, your computer does
-that work instead, which is several times faster and doesn't wait in line.
+machine in Aldus's cloud. While `aldus runner` is running, Aldus gives each
+piece of that work to whichever finishes it sooner. Your computer works
+faster, so looks at pages, cover pictures and small layouts take seconds on
+it. It sends slower, so a layout or a print file with large results (a picture
+book's print file is hundreds of megabytes) stays on Aldus's own machine when
+sending them from your computer would take longer. Aldus chooses by itself.
+
+The runner needs you to be signed in (`aldus login`). An assistant working
+without you can't sign in, and doesn't need to: without the runner, Aldus's
+own machine does all of the work.
 
 It runs the same program Aldus's own machine runs, downloaded from Aldus and
 checked against its hash, as a separate process that listens only on your

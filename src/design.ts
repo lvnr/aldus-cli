@@ -271,7 +271,7 @@ export function missingTrimMessage(docRel: string, facts: LocalBookFacts, master
 export function chaptersDesignMessage(docRel: string): string {
   return [
     `${docRel} holds no pages to lay out here. The pages of a book written in chapters are laid out by Aldus from its chapters: run \`aldus push\`, then have Aldus lay them out (the connector's lay_out_pages, or the Pages room).`,
-    "With `aldus runner` running, that layout happens on this computer.",
+    "With `aldus runner` running, Aldus may do that layout on this computer.",
     'A book built page by page builds here when its design holds the pages: a whole Matenadar document (`matenadar`, `design`, `content`), or a design whose first kept edit sets every page (`{ "op": "set", "path": "/content", "value": [ …pages… ] }`).',
   ].join(" ");
 }

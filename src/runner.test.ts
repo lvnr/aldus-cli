@@ -670,11 +670,13 @@ describe("aldus runner", () => {
     let out = "";
     const io = { stdout: (chunk: string) => void (out += chunk), stderr: (chunk: string) => void (out += chunk) };
     expect(await runCli(["runner"], { cwd: env.ALDUS_HOME, env: { ...env, ALDUS_TOKEN: "" }, ...io })).toBe(1);
-    expect(out).toContain("You're not signed in to Aldus. Run `aldus login` first.");
+    expect(out).toContain("You're not signed in to Aldus: run `aldus login` first");
+    expect(out).toContain("On unattended work, carry on without the runner: Aldus's own machine does the work.");
 
     out = "";
     expect(await runCli(["runner"], { cwd: env.ALDUS_HOME, env: { ...env, ALDUS_TOKEN: "someone else's" }, ...io })).toBe(1);
-    expect(out).toContain("Your sign-in to Aldus has ended");
+    expect(out).toContain("Your sign-in to Aldus has ended: run `aldus login` again");
+    expect(out).toContain("On unattended work, carry on without the runner: Aldus's own machine does the work.");
 
     out = "";
     expect(await runCli(["runner"], { cwd: env.ALDUS_HOME, env, ...io })).toBe(0);

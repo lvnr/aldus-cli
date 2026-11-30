@@ -34,10 +34,14 @@ The book's rooms in Aldus:
 ## How to work
 
 1. Start \`aldus runner\` in the background once (\`npx -y @askaldus/cli@latest runner\`).
-   While it runs, this computer does the heavy work Aldus's tools start (laying out
-   pages, drawing looks and covers, making the files), in seconds. It needs no
+   While it runs, Aldus gives this computer the heavy work it finishes sooner:
+   looks at pages, cover pictures and small layouts take seconds here. Work with
+   large results (a picture book's print file is hundreds of megabytes) stays on
+   Aldus's own machine when sending them from here would take longer. Aldus
+   chooses by itself, so nothing changes in how you work. The runner needs no
    attention and stops itself after an hour idle; \`aldus runner --status\` and
-   \`aldus runner --stop\` are there if you need them.
+   \`aldus runner --stop\` are there if you need them. If it says you are not
+   signed in, carry on without it: sign-in needs the author's click.
 2. \`aldus pull\` so you edit the latest version.
 3. Edit the files here.
 4. Check the pages: \`aldus pages build\`, then \`aldus look\` (or \`aldus look <page>\`)
@@ -48,8 +52,11 @@ The book's rooms in Aldus:
      the pages name. It builds here as it is.
    - A book written in chapters is laid out by Aldus from its chapters:
      \`aldus pages build\` says so. Push, then have Aldus lay the pages out (the
-     connector's lay_out_pages; with the runner going, that happens on this computer)
-     and look at them with look_at_pages.
+     connector's lay_out_pages) and look at them with look_at_pages.
+   - The build fetches the typefaces of Aldus's type library by itself and,
+     signed in, the author's own fonts from Aldus. When it says the pages use a
+     stand-in for a typeface, do what its note says, or judge the type on the
+     pages Aldus lays out, not on this preview.
 5. Send the work to Aldus with \`aldus push -m "<what changed>"\`. Push after each
    finished piece of work, not only at the end. Pushed pictures are the book's for
    its pages: they need no other registration.
