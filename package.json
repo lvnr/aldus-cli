@@ -1,7 +1,7 @@
 {
   "name": "@askaldus/cli",
-  "version": "0.2.1",
-  "description": "Work on your Aldus books in a local folder: sign in, pull, lay out pages locally, push, and make the book's files.",
+  "version": "0.3.0",
+  "description": "Work on your Aldus books in a local folder: sign in, pull, lay out pages locally, push, make the book's files, and let this computer do Aldus's heavy work.",
   "keywords": [
     "aldus",
     "books",
@@ -53,6 +53,10 @@
       "types": "./dist/oauth.d.ts",
       "default": "./dist/oauth.js"
     },
+    "./runner": {
+      "types": "./dist/runner.d.ts",
+      "default": "./dist/runner.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -72,6 +76,10 @@
     "node": ">=20"
   },
   "author": "Levon Arakelyan",
+  "optionalDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "sharp": "0.34.5"
+  },
   "devDependencies": {
     "@types/node": "20.19.43",
     "typescript": "5.9.3",

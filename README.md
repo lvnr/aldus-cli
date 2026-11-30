@@ -39,7 +39,7 @@ In CI, set `ALDUS_TOKEN` instead of signing in.
 aldus init <book id> --dir my-book   # make a local copy of the book
 cd my-book
 aldus pull                           # bring in the latest version
-aldus pages build                    # lay out the pages here, at no cost (whole page designs)
+aldus pages build                    # lay out the pages here, at no cost (designs that hold their pages)
 aldus look 12                        # see page 12 and any problems
 aldus status                         # what isn't sent to Aldus yet
 aldus push -m "Tightened chapter 3"  # send your changes, all at once
@@ -47,9 +47,29 @@ aldus push -m "Tightened chapter 3"  # send your changes, all at once
 
 The book's id is in its address in Aldus: `https://askaldus.com/books/<book id>`.
 
-A book whose design Aldus sets with its chapters (most prose books) is laid out
-in Aldus instead: push, then lay the pages out in Aldus's Pages room. It is free
-and uses no AI.
+### Which designs build here
+
+`aldus pages build` lays out a design that holds its own pages. A book built
+page by page (a picture book, a colouring or activity book) keeps them in
+`design/interior.json` in one of two shapes, and you can write either yourself
+and push it; Aldus does not need to lay anything out first:
+
+- a whole Matenadar document:
+  `{ "matenadar": "1", "meta": { … }, "design": { … }, "content": [ …pages… ] }`
+- a design whose first kept edit sets every page:
+  `{ "design": { … }, "edits": [ { "op": "set", "at": "", "path": "/content", "value": [ …pages… ] }, …later edits… ] }`
+
+The second shape leaves the title, author, language and page size to the book.
+`aldus pull` brings those settings, and every master that names no size takes
+the book's trim (and Aldus's usual margins when it names none). In a folder
+without the settings, give the trim yourself: `aldus pages build --trim 8.5x11`
+(width x height, in inches). Edits kept after the first are replayed over the
+pages; one that no longer fits is left out and counted (`skippedEdits`).
+
+The pages of a book written in chapters (most prose books) are laid out by
+Aldus from its chapters: push, then lay the pages out in Aldus's Pages room. It
+is free and uses no AI, and with `aldus runner` running it happens on your
+computer.
 
 A push sends everything together or nothing. If the book points to a picture
 that isn't in the folder, nothing is sent until it's there, so Aldus never shows
@@ -63,6 +83,38 @@ aldus files make --format ebook   # just one
 ```
 
 It waits until Aldus has made them and prints their links.
+
+## Let this computer do the heavy work
+
+```sh
+aldus runner            # start; leave it running, stop it with Ctrl-C
+aldus runner --status   # is one running on this computer, since when, how many calls
+aldus runner --stop     # stop it from another terminal
+```
+
+Aldus's heavy work (laying out a book's pages, drawing its page and cover
+pictures, making the print file, checking a PDF) normally runs on a small
+machine in Aldus's cloud. While `aldus runner` is running, your computer does
+that work instead, which is several times faster and doesn't wait in line.
+
+It runs the same program Aldus's own machine runs, downloaded from Aldus and
+checked against its hash, as a separate process that listens only on your
+computer. Nothing is uploaded except the results of the work Aldus asked for
+(page pictures, the print file); your sign-in is never given to that program.
+The book's files it needs are read from this computer when `aldus pull` or
+`aldus push` has already put them here, and downloaded once otherwise, into
+`~/.aldus/cache/files` (kept under 8 GB).
+
+When the runner is stopped, away, or can't do a piece of work, Aldus's own
+machine does it, so nothing depends on it. It stops by itself after an hour
+with no work. `--quiet` prints only problems, `--json` prints one JSON object
+per line, and `--once` leaves at the first moment there is no work.
+
+The runner needs two packages that npm installs with the tool where your
+computer supports them (`sharp` and `@resvg/resvg-js`). If they are missing,
+the runner says so and leaves the work to Aldus's own machine; installing with
+`npm i -g @askaldus/cli`, or running `npx -y @askaldus/cli@latest runner`,
+brings them.
 
 Every command takes `--json` for scripts and assistants.
 

@@ -200,6 +200,30 @@ export type CliMe = {
   bookId?: string | null;
 };
 
+/** What Aldus answers `aldus runner`'s hello: who it serves, what to run, and how often to speak. */
+export type RunnerHello = {
+  ok: true;
+  runnerId: string;
+  workspaceId: string;
+  bundle: { sha256: string; bytes: number; url: string };
+  engine: { revision: string; url: string; sha256?: string };
+  commands: string[];
+  pollWaitMs: number;
+  beatEveryMs: number;
+  idleExitMs: number;
+};
+
+/** One piece of Aldus's heavy work, for the local machine server to carry out. */
+export type RunnerCall = { id: string; command: string; input: unknown; timeoutMs?: number };
+
+export type RunnerWrite = { key: string; bytes: number; contentType: string };
+export type RunnerFilesAsk = { read?: string[]; head?: string[]; write?: RunnerWrite[] };
+export type RunnerFilesAnswer = {
+  read?: Record<string, string | null>;
+  head?: Record<string, boolean>;
+  write?: { key: string; present?: boolean; target?: UploadTarget | null }[];
+};
+
 /** Where the API client gets its bearer token, and how it refreshes it on a 401. */
 export type TokenProvider = {
   token(): Promise<string | null>;
@@ -367,7 +391,7 @@ export class AldusApiClient {
 
   private async requestJson<T>(
     endpointPath: string,
-    init: { method?: string; body?: unknown; okStatuses?: number[] } = {},
+    init: { method?: string; body?: unknown; okStatuses?: number[]; signal?: AbortSignal } = {},
   ): Promise<{ status: number; data: T }> {
     const url = `${this.apiUrl}${endpointPath}`;
     const hasBody = init.body !== undefined;
@@ -376,6 +400,7 @@ export class AldusApiClient {
         method: init.method ?? "GET",
         headers: this.headers(token, hasBody ? { "content-type": "application/json" } : {}),
         body: hasBody ? JSON.stringify(init.body) : undefined,
+        ...(init.signal ? { signal: init.signal } : {}),
       });
 
     let response = await send(this.auth ? await this.auth.token() : this.token);
@@ -659,6 +684,46 @@ export class AldusApiClient {
   async getMe(): Promise<CliMe> {
     const { data } = await this.requestJson<CliMe>("/api/cli/me");
     return data;
+  }
+
+  private async runnerPost<T>(route: string, body: unknown, init: { okStatuses?: number[]; signal?: AbortSignal } = {}): Promise<T> {
+    const { data } = await this.requestJson<T>(`/api/cli/runner/${route}`, { method: "POST", body, ...init });
+    return data;
+  }
+
+  /** `aldus runner` says it is here (`POST /api/cli/runner/hello`). */
+  runnerHello(input: { name: string; version: string; platform: string; node: string }, signal?: AbortSignal): Promise<RunnerHello> {
+    return this.runnerPost<RunnerHello>("hello", input, { signal });
+  }
+
+  /** Waits for the next call (a long poll; `call` is null when none came). */
+  runnerNext(runnerId: string, signal?: AbortSignal): Promise<{ ok: true; call: RunnerCall | null }> {
+    return this.runnerPost("next", { runnerId }, { signal });
+  }
+
+  /** A sign of life while a call is carried out; `cancel` says the caller gave up. */
+  runnerBeat(runnerId: string, callId: string | null, signal?: AbortSignal): Promise<{ ok: true; cancel?: boolean }> {
+    return this.runnerPost("beat", { runnerId, callId }, { signal });
+  }
+
+  /** Sends a call's answer; true when Aldus took it (false when the call was already cancelled or answered). */
+  async runnerResult(runnerId: string, callId: string, status: number, body: Record<string, unknown>): Promise<boolean> {
+    const { status: answered } = await this.requestJson<unknown>("/api/cli/runner/result", {
+      method: "POST",
+      body: { runnerId, callId, status, body },
+      okStatuses: [409],
+    });
+    return answered !== 409;
+  }
+
+  /** The link desk: signed links to read, whether files exist, and where to upload. */
+  runnerFiles(runnerId: string, ask: RunnerFilesAsk, signal?: AbortSignal): Promise<RunnerFilesAnswer> {
+    return this.runnerPost<RunnerFilesAnswer>("files", { runnerId, ...ask }, { signal });
+  }
+
+  /** Ends the runner now. */
+  async runnerBye(runnerId: string, signal?: AbortSignal): Promise<void> {
+    await this.runnerPost("bye", { runnerId }, { signal });
   }
 
   /** Asks Aldus to make the book's files from a pushed revision (`POST /api/books/{id}/builds`, 202). */

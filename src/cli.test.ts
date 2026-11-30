@@ -1,13 +1,13 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = path.resolve(PKG_ROOT, "..", "..");
@@ -32,9 +32,17 @@ import {
   scanWorkspace,
   sha256Hex,
 } from "./lock.js";
+import { runnerFilesDir } from "./file-cache.js";
 import { buildLocalPages, engineWasmOptions, fontCacheDir, MATENADAR_WASM_SHORT_REV, resolveWasmPath, wasmCachePath } from "./wasm.js";
 
 const execFileAsync = promisify(execFile);
+
+/** The tests' own `~/.aldus`: no command here reads or writes the real one. */
+const TEST_HOME = mkdtempSync(path.join(os.tmpdir(), "aldus-cli-home-"));
+
+afterAll(() => {
+  rmSync(TEST_HOME, { recursive: true, force: true });
+});
 
 const tempDirs: string[] = [];
 
@@ -350,7 +358,7 @@ async function execCli(
   const code = await runCli(argv, {
     cwd: options.cwd,
     fetch: options.fetch,
-    env: options.env ?? { ALDUS_TOKEN: "tok_test_123" },
+    env: options.env ?? { ALDUS_TOKEN: "tok_test_123", ALDUS_HOME: TEST_HOME },
     sleep: async () => undefined,
     openBrowser: options.openBrowser,
     canOpenBrowser: options.canOpenBrowser,
@@ -924,6 +932,8 @@ describe("@askaldus/cli local-first workflow", () => {
     expect(pkg.publishConfig).toEqual({ access: "public" });
     expect(pkg.files).toEqual(["bin", "dist"]);
     expect(pkg.dependencies ?? {}).toEqual({});
+    // The two native packages the runner's server program loads: the platform's own versions, and optional.
+    expect(pkg.optionalDependencies).toEqual({ "@resvg/resvg-js": "^2.6.2", sharp: "0.34.5" });
 
     const dir = await makeTempDir();
     const ver = await execCli(["version", "--json"], { cwd: dir });
@@ -935,6 +945,8 @@ describe("@askaldus/cli local-first workflow", () => {
     expect(help.stdout).toContain("aldus push");
     expect(help.stdout).toContain("aldus pages build");
     expect(help.stdout).toContain("aldus files make");
+    expect(help.stdout).toContain("aldus runner");
+    expect(help.stdout).toContain("aldus runner --status | --stop");
 
     const helpJson = await execCli(["--help", "--json"], { cwd: dir });
     expect(JSON.parse(helpJson.stdout)).toMatchObject({ ok: true, name: "@askaldus/cli" });
@@ -944,6 +956,68 @@ describe("@askaldus/cli local-first workflow", () => {
     expect(existsSync(binPath)).toBe(true);
     const { stdout } = await execFileAsync(process.execPath, [binPath, "version", "--json"], { cwd: dir });
     expect(JSON.parse(stdout)).toMatchObject({ name: "@askaldus/cli", version: CLI_VERSION });
+  });
+});
+
+describe("@askaldus/cli and the runner's files", () => {
+  it("init, pull and push keep the book's settings and place its files where the runner looks first", async () => {
+    const home = await makeTempDir("aldus-home-");
+    const dir = await makeTempDir("aldus-book-");
+    const env = { ALDUS_TOKEN: "tok_test_123", ALDUS_HOME: home };
+    const settings = JSON.stringify({ bookId: "book_test_01", title: "Happy Cats", settings: { "setting:trim": { value: "8.5x11", hash: "h", version: 1 } } });
+    const server = createMockAldusServer({
+      initialFiles: {
+        "manuscript/chapter-01.md": { content: "# One\n\nA cat.", contentType: "text/markdown" },
+        "visuals/cat.png": { content: new Uint8Array([137, 80, 78, 71, 1, 2, 3]), contentType: "image/png" },
+        ".aldus/settings.json": { content: settings, contentType: "application/json" },
+      },
+    });
+    const kept = (bytes: Uint8Array | string) =>
+      path.join(runnerFilesDir(env), "ws_test_01", sha256Hex(typeof bytes === "string" ? new TextEncoder().encode(bytes) : bytes));
+
+    const init = await execCli(["init", server.bookId, "--json"], { cwd: dir, fetch: server.fetch, env });
+    expect(init.code).toBe(0);
+    expect(JSON.parse(init.stdout).fileCount).toBe(2);
+
+    // The settings are local notes beside the lock: read by `aldus pages build`, never tracked or sent.
+    expect(await readFile(path.join(dir, ".aldus", "settings.json"), "utf8")).toBe(settings);
+    expect(Object.keys((await readLock(dir))!.files).sort()).toEqual(["manuscript/chapter-01.md", "visuals/cat.png"]);
+    expect(await readFile(kept("# One\n\nA cat."), "utf8")).toBe("# One\n\nA cat.");
+    expect(existsSync(kept(new Uint8Array([137, 80, 78, 71, 1, 2, 3])))).toBe(true);
+
+    // A push places what it sent.
+    await mkdir(path.join(dir, "visuals"), { recursive: true });
+    await writeFile(path.join(dir, "visuals", "dog.png"), "a dog, drawn");
+    const push = await execCli(["push", "--json"], { cwd: dir, fetch: server.fetch, env });
+    expect(push.code).toBe(0);
+    expect(await readFile(kept("a dog, drawn"), "utf8")).toBe("a dog, drawn");
+    expect(server.commitCalls.at(-1)!.put.map((file) => file.path)).toEqual(["visuals/dog.png"]);
+
+    // A pull places what it brought, and brings the settings as they are now.
+    const changed = JSON.stringify({ bookId: "book_test_01", title: "Happy Cats", settings: { "setting:trim": { value: "8x10", hash: "i", version: 2 } } });
+    server.serverAdvance({
+      "visuals/bird.png": { content: "a bird, drawn", contentType: "image/png" },
+      ".aldus/settings.json": { content: changed, contentType: "application/json" },
+    });
+    const pull = await execCli(["pull", "--json"], { cwd: dir, fetch: server.fetch, env });
+    expect(pull.code).toBe(0);
+    expect(JSON.parse(pull.stdout).downloaded).toEqual(["visuals/bird.png"]);
+    expect(await readFile(kept("a bird, drawn"), "utf8")).toBe("a bird, drawn");
+    expect(await readFile(path.join(dir, ".aldus", "settings.json"), "utf8")).toBe(changed);
+
+    // Nothing about the cache is a change to the book.
+    const status = await execCli(["status", "--check-clean", "--json"], { cwd: dir, fetch: server.fetch, env });
+    expect(status.code).toBe(0);
+    expect(JSON.parse(status.stdout)).toMatchObject({ clean: true, runner: { running: false } });
+    const said = await execCli(["status"], { cwd: dir, fetch: server.fetch, env });
+    expect(said.stdout).toContain("No runner is running on this computer");
+
+    // A copy with no workspace id of its own is not placed anywhere.
+    const plain = createMockAldusServer({ initialFiles: { "a.md": { content: "a", contentType: "text/markdown" } }, checkpointExtras: { workspaceId: undefined } });
+    const other = await makeTempDir("aldus-book-");
+    const otherHome = await makeTempDir("aldus-home-");
+    expect((await execCli(["init", plain.bookId], { cwd: other, fetch: plain.fetch, env: { ...env, ALDUS_HOME: otherHome } })).code).toBe(0);
+    expect(existsSync(runnerFilesDir({ ALDUS_HOME: otherHome }))).toBe(false);
   });
 });
 

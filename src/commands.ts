@@ -29,6 +29,8 @@ import {
   saveCredentials,
   writePrivateJson,
 } from "./auth.js";
+import { parseTrim, SETTINGS_REL_PATH } from "./design.js";
+import { seedFileCache } from "./file-cache.js";
 import {
   extractRequiredRefsDetailed,
   findMissingRefs,
@@ -40,9 +42,11 @@ import {
   readLock,
   requireLock,
   scanWorkspace,
+  sha256Hex,
   writeLock,
 } from "./lock.js";
 import { login, OAuthError, revokeToken, TokenSession } from "./oauth.js";
+import { DEFAULT_PARALLEL, listRunners, type RunnerEvent, type RunnerState, runRunner, stopRunners } from "./runner.js";
 import { CLI_VERSION, PACKAGE_NAME } from "./version.js";
 import { buildLocalPages, MATENADAR_WASM_REVISION, type PreviewManifest } from "./wasm.js";
 
@@ -61,10 +65,12 @@ export type CliContext = {
   openBrowser?: (url: string) => Promise<boolean>;
   /** Whether a browser can open here; detected when unset. */
   canOpenBrowser?: boolean;
+  /** Stops a command that runs until told to (`aldus runner`); Ctrl-C when unset. */
+  signal?: AbortSignal;
 };
 
-type Ctx = Required<Omit<CliContext, "openBrowser" | "canOpenBrowser">> &
-  Pick<CliContext, "openBrowser" | "canOpenBrowser">;
+type Ctx = Required<Omit<CliContext, "openBrowser" | "canOpenBrowser" | "signal">> &
+  Pick<CliContext, "openBrowser" | "canOpenBrowser" | "signal">;
 
 type ParsedArgs = {
   positionals: string[];
@@ -89,6 +95,8 @@ const VALUE_FLAGS = new Set([
   "out",
   "font-dir",
   "timeout",
+  "trim",
+  "parallel",
 ]);
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -176,6 +184,7 @@ function resolveCtx(ctx: CliContext = {}): Ctx {
     sleep: ctx.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))),
     openBrowser: ctx.openBrowser,
     canOpenBrowser: ctx.canOpenBrowser,
+    signal: ctx.signal,
   };
 }
 
@@ -237,6 +246,50 @@ async function linksOf(dir: string, lock: LockFile): Promise<BookLinks> {
   return meta?.bookId === lock.bookId ? meta.links : bookLinksFor(lock.apiUrl, lock.bookId);
 }
 
+/**
+ * Keeps the book's settings (its title, pen name, language and trim) beside the lock, as the
+ * checkpoint gives them: `aldus pages build` reads them for a design whose pages take the
+ * book's trim. Never a reason to fail a pull.
+ */
+async function saveBookSettings(dir: string, checkpoint: CheckpointResponse, api: AldusApiClient): Promise<void> {
+  try {
+    const entry = checkpoint.files?.[SETTINGS_REL_PATH];
+    if (!entry) return;
+    const target = path.join(dir, ...SETTINGS_REL_PATH.split("/"));
+    const held = await readFile(target).catch(() => null);
+    if (held && sha256Hex(new Uint8Array(held.buffer, held.byteOffset, held.byteLength)) === entry.sha256) return;
+    const url = downloadUrlForEntry(checkpoint, entry);
+    if (!url) return;
+    const bytes = await api.downloadBlob(url, entry.sha256);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, bytes);
+  } catch {
+    // The settings stay as they were.
+  }
+}
+
+/** The book's files, as the lock names them, placed where `aldus runner` looks before it downloads anything. */
+function seedRunnerFiles(ctx: Ctx, dir: string, workspaceId: string, files: Record<string, LockFileEntry>) {
+  return seedFileCache(
+    dir,
+    workspaceId,
+    Object.entries(files).map(([filePath, entry]) => ({ path: filePath, sha256: entry.sha256, bytes: entry.bytes })),
+    { env: ctx.env },
+  );
+}
+
+/** When a runner began, in the reader's own words for a day and a time. */
+function sinceText(iso: string): string {
+  const at = new Date(iso);
+  return Number.isNaN(at.getTime()) ? iso : at.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function runnerLine(runners: readonly RunnerState[]): string {
+  const [first] = runners;
+  if (!first) return "No runner is running on this computer (`aldus runner` has it do Aldus's heavy work).";
+  return `A runner is doing Aldus's heavy work on this computer (since ${sinceText(first.startedAt)}, ${plural(first.calls, "call")}).`;
+}
+
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 function formatBytes(bytes: number): string {
@@ -276,9 +329,11 @@ Usage:
   aldus pull [--force]                            Bring in the latest version from Aldus
   aldus status [--check-clean]                    Show what isn't sent to Aldus yet (--check-clean: fail if anything)
   aldus push [-m <message>]                       Send your changes to Aldus, all at once
-  aldus pages build [--pages 1-12] [--dpi <n>]    Lay out the pages here, at no cost
+  aldus pages build [--pages 1-12] [--dpi <n>]    Lay out the pages here, at no cost (--trim 8.5x11: the book's trim, when the folder doesn't say)
   aldus look [page]                               Show the laid-out pages (or one page) and any problems
   aldus files make [--format print|ebook|cover|all]  Have Aldus make the book's files, and wait for them
+  aldus runner [--quiet] [--once]                 Have this computer do Aldus's heavy work (layouts, page pictures, print files) until Ctrl-C
+  aldus runner --status | --stop                  Say whether a runner is running on this computer, or stop it
   aldus version                                   Show the version
 
 Every command takes --json. In CI, set ALDUS_TOKEN instead of signing in.`;
@@ -294,12 +349,20 @@ const HELP_JSON = {
     "pull [--force]",
     "status [--check-clean]",
     "push [-m <message>]",
-    "pages build [--pages <list>] [--dpi <n>]",
+    "pages build [--pages <list>] [--dpi <n>] [--trim <width>x<height>]",
     "look [page]",
     "files make [--format print|ebook|cover|all] [--no-wait] [--timeout <seconds>]",
+    "runner [--quiet] [--once] [--parallel <n>]",
+    "runner --status",
+    "runner --stop",
     "version",
   ],
-  env: { ALDUS_TOKEN: "a bearer token for CI", ALDUS_API_URL: "another Aldus (tests)", ALDUS_HOME: "where sign-in and caches live" },
+  env: {
+    ALDUS_TOKEN: "a bearer token for CI",
+    ALDUS_API_URL: "another Aldus (tests)",
+    ALDUS_HOME: "where sign-in and caches live",
+    ALDUS_RUNNER_NATIVE_FROM: "a package.json whose node_modules holds sharp and @resvg/resvg-js for `aldus runner` (this tool's own by default)",
+  },
 };
 
 async function cmdInit(args: ParsedArgs, ctx: Ctx): Promise<number> {
@@ -359,6 +422,8 @@ async function cmdInit(args: ParsedArgs, ctx: Ctx): Promise<number> {
   };
   await writeLock(dir, lock);
   const meta = await saveBookMeta(dir, checkpoint, resolvedBookId, auth.apiUrl, ctx.now());
+  await saveBookSettings(dir, checkpoint, api);
+  await seedRunnerFiles(ctx, dir, lock.workspaceId, lockFiles);
   const agentFiles = await writeAgentFiles(dir, { bookId: resolvedBookId, links: meta.links });
 
   emitOut(
@@ -488,6 +553,8 @@ async function cmdPull(args: ParsedArgs, ctx: Ctx): Promise<number> {
     files: nextLockFiles,
   });
   const meta = await saveBookMeta(dir, remote, lock.bookId, auth.apiUrl, ctx.now());
+  await saveBookSettings(dir, remote, api);
+  await seedRunnerFiles(ctx, dir, remote.workspaceId ?? lock.workspaceId, nextLockFiles);
   if (!existsSync(path.join(dir, "AGENTS.md"))) {
     await writeAgentFiles(dir, { bookId: lock.bookId, links: meta.links });
   }
@@ -524,6 +591,7 @@ async function cmdStatus(args: ParsedArgs, ctx: Ctx): Promise<number> {
   const missingSet = new Set(missingRefs);
   const missingDetails = refSources.filter((item) => missingSet.has(item.ref));
   const clean = !scan.dirty && missingRefs.length === 0;
+  const runners = await listRunners(ctx.env, lock.apiUrl).catch(() => []);
 
   const payload = {
     ok: !checkClean || clean,
@@ -540,6 +608,9 @@ async function cmdStatus(args: ParsedArgs, ctx: Ctx): Promise<number> {
     requiredRefs,
     missingRefs,
     links: await linksOf(dir, lock),
+    runner: runners[0]
+      ? { running: true, since: runners[0].startedAt, calls: runners[0].calls, pid: runners[0].pid }
+      : { running: false },
     ...(clean
       ? {}
       : {
@@ -576,6 +647,7 @@ async function cmdStatus(args: ParsedArgs, ctx: Ctx): Promise<number> {
   if (!clean) {
     lines.push(String(payload.action));
   }
+  lines.push(runnerLine(runners));
 
   emitOut(ctx, jsonMode, payload, lines.join("\n"));
 
@@ -743,6 +815,7 @@ async function cmdPush(args: ParsedArgs, ctx: Ctx): Promise<number> {
     lastSyncedAt: commitResult.committedAt,
     files: nextLockFiles,
   });
+  await seedRunnerFiles(ctx, dir, lock.workspaceId, nextLockFiles);
   const links = await linksOf(dir, lock);
 
   emitOut(
@@ -812,6 +885,13 @@ async function cmdPagesBuild(args: ParsedArgs, ctx: Ctx): Promise<number> {
     return 1;
   }
 
+  const trimRaw = stringFlag(args.flags, "trim");
+  if (trimRaw && !parseTrim(trimRaw)) {
+    const message = `Invalid --trim value: ${trimRaw} (width x height in inches, such as 8.5x11).`;
+    emitErr(ctx, jsonMode, { ok: false, error: message }, message);
+    return 1;
+  }
+
   const fontDir = stringFlag(args.flags, "font-dir");
   const lock = await readLock(dir).catch(() => null);
   const meta = await readBookMeta(dir);
@@ -826,6 +906,7 @@ async function cmdPagesBuild(args: ParsedArgs, ctx: Ctx): Promise<number> {
     format: formatRaw,
     bleed: boolFlag(args.flags, "bleed"),
     pages: parsePageList(stringFlag(args.flags, "pages")),
+    trim: trimRaw,
     outDir: stringFlag(args.flags, "out"),
     wasmPath: stringFlag(args.flags, "wasm"),
     fontDirs: fontDir ? [fontDir] : undefined,
@@ -845,6 +926,9 @@ async function cmdPagesBuild(args: ParsedArgs, ctx: Ctx): Promise<number> {
     [
       `Laid out ${plural(result.pageCount, "page")} from ${result.doc} into ${path.relative(dir, result.previewDir) || result.previewDir}.`,
       `Problems: ${plural(errors, "error")}, ${plural(warnings, "warning")}${errors + warnings > 0 ? " (see `aldus look`)" : ""}.`,
+      ...(result.skippedEdits > 0
+        ? [`${plural(result.skippedEdits, "edit")} kept on the design could not be applied here and ${result.skippedEdits === 1 ? "was" : "were"} left out.`]
+        : []),
       ...(result.missingFiles.length > 0 ? [`Missing pictures: ${result.missingFiles.join(", ")}`] : []),
       ...result.pages.map(
         (p) => `  p.${p.page} (${p.side}) ${p.png ?? p.svg ?? ""} [${p.fingerprint.slice(0, 12)}]`,
@@ -1097,6 +1181,135 @@ async function cmdFilesMake(args: ParsedArgs, ctx: Ctx): Promise<number> {
   return 0;
 }
 
+const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+
+function durationText(ms: number): string {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 1) return `${Math.max(1, Math.round(ms / 1000))} seconds`;
+  if (minutes < 90) return plural(minutes, "minute");
+  return plural(Math.round(minutes / 60), "hour");
+}
+
+/** One line for an author about what the runner just did; null for what needs no line. */
+function runnerEventLine(event: RunnerEvent): { text: string; problem: boolean } | null {
+  switch (event.event) {
+    case "ready":
+      return { text: `This computer is doing Aldus's heavy work for ${event.who}. Leave this running; stop it with Ctrl-C.`, problem: false };
+    case "call":
+      if (event.outcome === "done") return { text: `${event.command} · ${seconds(event.ms)}`, problem: false };
+      if (event.outcome === "stopped") return { text: `${event.command} · stopped after ${seconds(event.ms)} (${event.error ?? "Aldus stopped waiting for it"})`, problem: false };
+      if (event.outcome === "refused") return { text: `${event.command} · refused: ${event.error ?? "not something this runner does"}`, problem: true };
+      return { text: `${event.command} · failed after ${seconds(event.ms)}: ${event.error ?? "no reason given"}`, problem: true };
+    case "problem":
+      return { text: event.message, problem: true };
+    case "note":
+      return { text: event.message, problem: false };
+    case "already":
+      return {
+        text: `A runner is already doing Aldus's heavy work on this computer (since ${sinceText(event.since)}, ${plural(event.calls, "call")}). Stop it with \`aldus runner --stop\`.`,
+        problem: false,
+      };
+    case "stopped":
+      if (event.reason === "signal") return { text: "Stopped. Aldus's own machine does the heavy work now.", problem: false };
+      if (event.reason === "idle") return { text: "No work came for a while, so this computer stopped doing Aldus's heavy work. Start it again with `aldus runner`.", problem: false };
+      return null;
+  }
+}
+
+async function cmdRunner(args: ParsedArgs, ctx: Ctx): Promise<number> {
+  const jsonMode = boolFlag(args.flags, "json");
+  const quiet = boolFlag(args.flags, "quiet", "q");
+  const apiFlag = stringFlag(args.flags, "api");
+  const onlyApi = apiFlag ? normalizeApiUrl(apiFlag) : undefined;
+  const shown = (state: RunnerState) => ({
+    pid: state.pid,
+    apiUrl: state.apiUrl,
+    workspaceId: state.workspaceId,
+    who: state.who,
+    ready: state.ready,
+    since: state.startedAt,
+    calls: state.calls,
+    failed: state.failed,
+    lastCallAt: state.lastCallAt,
+  });
+
+  if (boolFlag(args.flags, "status")) {
+    const runners = await listRunners(ctx.env, onlyApi);
+    emitOut(ctx, jsonMode, { ok: true, running: runners.length > 0, runners: runners.map(shown) }, runnerLine(runners));
+    return 0;
+  }
+
+  if (boolFlag(args.flags, "stop")) {
+    const stopped = await stopRunners(ctx.env, onlyApi);
+    emitOut(
+      ctx,
+      jsonMode,
+      { ok: true, stopped: stopped.length, runners: stopped.map(shown) },
+      stopped.length > 0
+        ? "Stopped the runner on this computer. Aldus's own machine does the heavy work now."
+        : "No runner is running on this computer.",
+    );
+    return 0;
+  }
+
+  const parallelRaw = stringFlag(args.flags, "parallel");
+  const parallel = parallelRaw ? Number(parallelRaw) : DEFAULT_PARALLEL;
+  if (!Number.isInteger(parallel) || parallel < 1 || parallel > 16) {
+    const message = `Invalid --parallel value: ${parallelRaw} (a whole number from 1 to 16).`;
+    emitErr(ctx, jsonMode, { ok: false, error: message }, message);
+    return 1;
+  }
+
+  const { api, auth } = await apiFor(ctx, apiFlag);
+  if (!auth.token) {
+    const message = "You're not signed in to Aldus. Run `aldus login` first.";
+    emitErr(ctx, jsonMode, { ok: false, error: "not_signed_in", message }, message);
+    return 1;
+  }
+
+  const emit = (event: RunnerEvent) => {
+    // One JSON object a line, as they happen.
+    if (jsonMode) {
+      ctx.stdout(`${JSON.stringify(event)}\n`);
+      return;
+    }
+    const line = runnerEventLine(event);
+    if (!line) return;
+    if (line.problem && (quiet || event.event === "problem")) ctx.stderr(`${line.text}\n`);
+    else if (!quiet) ctx.stdout(`${line.text}\n`);
+  };
+
+  const controller = new AbortController();
+  const onSignal = () => controller.abort();
+  if (ctx.signal) {
+    if (ctx.signal.aborted) controller.abort();
+    else ctx.signal.addEventListener("abort", onSignal, { once: true });
+  } else {
+    // A second Ctrl-C ends the process at once.
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+  }
+
+  try {
+    return await runRunner({
+      api,
+      apiUrl: auth.apiUrl,
+      env: ctx.env,
+      cwd: ctx.cwd,
+      fetch: ctx.fetch,
+      sleep: ctx.sleep,
+      signal: controller.signal,
+      emit,
+      once: boolFlag(args.flags, "once"),
+      parallel,
+    });
+  } finally {
+    ctx.signal?.removeEventListener("abort", onSignal);
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
+  }
+}
+
 function describeMe(me: CliMe): string {
   const name = me.user.name?.trim();
   const email = me.user.email?.trim();
@@ -1277,10 +1490,12 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
         return await cmdPush(args, ctx);
       case "look":
         return await cmdLook(args, ctx);
+      case "runner":
+        return await cmdRunner(args, ctx);
       case "pages": {
         const sub = args.positionals[1];
         if (sub === "build") return await cmdPagesBuild(args, ctx);
-        emitErr(ctx, jsonMode, { ok: false, error: `Unknown pages subcommand: ${sub ?? "(none)"}. Expected: build` }, `Unknown pages subcommand: ${sub ?? "(none)"}. Usage: aldus pages build [--doc <path>] [--dpi <n>]`);
+        emitErr(ctx, jsonMode, { ok: false, error: `Unknown pages subcommand: ${sub ?? "(none)"}. Expected: build` }, `Unknown pages subcommand: ${sub ?? "(none)"}. Usage: aldus pages build [--doc <path>] [--dpi <n>] [--trim <width>x<height>]`);
         return 1;
       }
       case "files": {

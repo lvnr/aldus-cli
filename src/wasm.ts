@@ -3,6 +3,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { aldusHomeDir, normalizeApiUrl } from "./auth.js";
+import {
+  CannotApplyError,
+  chaptersDesignMessage,
+  missingTrimMessage,
+  NO_DESIGN_MESSAGE,
+  readBookFacts,
+  readPageDesign,
+  replayEdits,
+} from "./design.js";
 import { sha256Hex } from "./lock.js";
 
 /** Matches `src/vision/engine/revision.ts` (`public/matenadar/<first 12>/matenadar.wasm`). */
@@ -177,6 +186,16 @@ export class MatenadarEngine {
   check(options: CheckOptions = {}): Issue[] {
     const check = { min_ppi: SOFT_PPI, ...options };
     return printResolutionIssues(this.call("check", check) as Issue[], check.min_ppi);
+  }
+
+  /** Applies a list of edits to the open document as one change; the engine refuses it whole or takes it whole. */
+  apply(ops: readonly Record<string, unknown>[]): void {
+    this.call("apply", { ops });
+  }
+
+  /** The open document as it stands, with the edits applied to it. */
+  document(): Record<string, unknown> {
+    return this.call("document", {}) as Record<string, unknown>;
   }
 
   call(
@@ -528,6 +547,8 @@ export type BuildLocalPagesOptions = {
   /** The engine the server names (checkpoint `engine.matenadar`); the built-in revision otherwise. */
   engine?: { revision?: string; url?: string; sha256?: string } | null;
   fetch?: typeof fetch;
+  /** The book's trim in inches ("8.5x11"), for a design whose pages take it; the book's own settings otherwise. */
+  trim?: string;
 };
 
 export type BuildLocalPagesResult = PreviewManifest & {
@@ -535,16 +556,17 @@ export type BuildLocalPagesResult = PreviewManifest & {
   manifestPath: string;
   wasmPath: string;
   timings: Record<string, number>;
+  /** "whole": a whole Matenadar document; "pages": a design that keeps its pages as its first edit. */
+  designKind: "whole" | "pages";
+  /** Edits kept on the design that were replayed over its pages. */
+  appliedEdits: number;
+  /** Kept edits that could not be applied here and were left out. */
+  skippedEdits: number;
 };
 
 function padPageNumber(page: number, total: number): string {
   const width = total >= 1000 ? 4 : 3;
   return String(page).padStart(width, "0");
-}
-
-/** A whole Matenadar document (what the engine lays out as it is), as against a design Aldus sets with the chapters. */
-function isWholeDocument(doc: unknown): boolean {
-  return typeof doc === "object" && doc !== null && !Array.isArray(doc) && "matenadar" in doc;
 }
 
 async function resolveDocPath(bookDir: string, explicitDoc?: string): Promise<{ rel: string; abs: string }> {
@@ -564,9 +586,7 @@ async function resolveDocPath(bookDir: string, explicitDoc?: string): Promise<{ 
     }
   }
 
-  throw new Error(
-    "This book has no page design yet (design/interior.json). Lay its pages out in Aldus once (the Pages room's Lay out the pages, or the connector's lay_out_pages), then `aldus pull` and build here.",
-  );
+  throw new Error(NO_DESIGN_MESSAGE);
 }
 
 async function readLocalAsset(bookDir: string, docDir: string, assetName: string): Promise<Uint8Array | null> {
@@ -612,13 +632,18 @@ export async function buildLocalPages(
 
   const docLoc = await resolveDocPath(rootDir, options.doc);
   const docRaw = await readFile(docLoc.abs, "utf8");
-  const doc = JSON.parse(docRaw) as unknown;
+  const kept = JSON.parse(docRaw) as unknown;
+  const facts = await readBookFacts(rootDir, options.trim);
+  const design = readPageDesign(kept, facts);
 
-  if (!isWholeDocument(doc)) {
-    throw new Error(
-      `This book's design (${docLoc.rel}) is set with its chapters by Aldus, not laid out here: run \`aldus push\`, have Aldus lay the pages out (the Pages room, or the connector's lay_out_pages, free and with no AI), then look at them there or \`aldus pull\`. A whole page design (a Matenadar document) builds here.`,
-    );
+  if (design.kind === "chapters") {
+    throw new Error(chaptersDesignMessage(docLoc.rel));
   }
+  if (design.unsizedMasters.length > 0) {
+    throw new Error(missingTrimMessage(docLoc.rel, facts, design.unsizedMasters));
+  }
+
+  let doc: unknown = design.document;
 
   const engineOptions = engineWasmOptions(options.engine, options.apiUrl);
   const engineRevision = engineOptions.revision ?? MATENADAR_WASM_REVISION;
@@ -662,7 +687,36 @@ export async function buildLocalPages(
   }
   lap("assets");
 
-  const opened = engine.open(doc, options.check);
+  let opened = engine.open(doc, options.check);
+  let skippedEdits = 0;
+
+  if (design.edits.length > 0) {
+    // The edits kept on the design, replayed over its pages as Aldus replays them, then the document opened again as edited.
+    try {
+      skippedEdits = replayEdits(
+        (ops) => {
+          try {
+            engine.apply(ops);
+          } catch (error) {
+            if (error instanceof MatenadarEngineError && error.status === 501) throw new CannotApplyError(error.message);
+            throw error;
+          }
+        },
+        design.edits,
+        design.batches,
+      );
+      if (skippedEdits < design.edits.length) {
+        doc = engine.document();
+        opened = engine.open(doc, options.check);
+      }
+    } catch (error) {
+      if (!(error instanceof CannotApplyError) && !(error instanceof MatenadarEngineError)) throw error;
+      // This engine can't replay them: none are applied, and the result says so.
+      skippedEdits = design.edits.length;
+      opened = engine.open(design.document, options.check);
+    }
+  }
+
   const pageInfos = engine.pages();
   const spreads = engine.spreads();
   const fingerprints = engine.fingerprint();
@@ -734,5 +788,8 @@ export async function buildLocalPages(
     manifestPath,
     wasmPath: resolvedWasm,
     timings,
+    designKind: design.kind,
+    appliedEdits: design.edits.length - skippedEdits,
+    skippedEdits,
   };
 }

@@ -33,16 +33,30 @@ The book's rooms in Aldus:
 
 ## How to work
 
-1. Start with \`aldus pull\` so you edit the latest version.
-2. Edit the files here.
-3. Check the pages: \`aldus pages build\`, then \`aldus look\` (or \`aldus look <page>\`)
-   and look at the pictures it names. Fix what looks wrong and build again. When the
-   book's design is one Aldus sets with the chapters, \`aldus pages build\` says so:
-   push, have Aldus lay the pages out (the connector's lay_out_pages), and look at
-   them with look_at_pages.
-4. Send the work to Aldus with \`aldus push -m "<what changed>"\`. Push after each
-   finished piece of work, not only at the end.
-5. To make the print, ebook and cover files, run \`aldus files make\` after pushing.
+1. Start \`aldus runner\` in the background once (\`npx -y @askaldus/cli@latest runner\`).
+   While it runs, this computer does the heavy work Aldus's tools start (laying out
+   pages, drawing looks and covers, making the files), in seconds. It needs no
+   attention and stops itself after an hour idle; \`aldus runner --status\` and
+   \`aldus runner --stop\` are there if you need them.
+2. \`aldus pull\` so you edit the latest version.
+3. Edit the files here.
+4. Check the pages: \`aldus pages build\`, then \`aldus look\` (or \`aldus look <page>\`)
+   and look at the pictures it names. Fix what looks wrong and build again.
+   - A book whose pages you build one by one keeps every page in
+     \`design/interior.json\`, either as a complete Matenadar document or as a design
+     whose first kept edit sets the whole \`/content\`. Its pictures sit at the paths
+     the pages name. It builds here as it is.
+   - A book written in chapters is laid out by Aldus from its chapters:
+     \`aldus pages build\` says so. Push, then have Aldus lay the pages out (the
+     connector's lay_out_pages; with the runner going, that happens on this computer)
+     and look at them with look_at_pages.
+5. Send the work to Aldus with \`aldus push -m "<what changed>"\`. Push after each
+   finished piece of work, not only at the end. Pushed pictures are the book's for
+   its pages: they need no other registration.
+6. Lay the pages out in Aldus (lay_out_pages) when a version is worth recording,
+   not after every small change. Never add a stand-in chapter to get pages, and
+   never upload a finished print file in place of the pages.
+7. To make the print, ebook and cover files, run \`aldus files make\` after pushing.
 
 ## Before you finish
 
