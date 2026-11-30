@@ -16,7 +16,7 @@ import { type AskAldusForFonts, familiesIn, familiesNotFound, fontCacheDir, libr
 import { sha256Hex } from "./lock.js";
 
 /** Matches `src/vision/engine/revision.ts` (`public/matenadar/<first 12>/matenadar.wasm`). */
-export const MATENADAR_WASM_REVISION = "630a688ae88940c8662a5491d36aebe78ba2680f";
+export const MATENADAR_WASM_REVISION = "8e96dcdd2a7cbdf2fdaf474761bc283a8e6aae17";
 export const MATENADAR_WASM_SHORT_REV = MATENADAR_WASM_REVISION.slice(0, 12);
 export const SOFT_PPI = 200;
 

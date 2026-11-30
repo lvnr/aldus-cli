@@ -947,4 +947,84 @@ describe("the runner's file cache", () => {
     await writeFile(path.join(home, "cache", "files"), "in the way");
     expect(await seedFileCache(home, WORKSPACE, [{ path: "x", sha256: sha256("x"), bytes: 1 }], { env: { ALDUS_HOME: home } })).toMatchObject({ placed: 0 });
   });
+
+  it("supports POST /o?m=head batch existence checks and concurrent out-of-order multipart uploads", async () => {
+    const spool = await tempDir("aldus-bridge-v4-");
+    const presentKey = `ws/${WORKSPACE}/${sha256("already-here")}`;
+    const missingKey = `ws/${WORKSPACE}/${sha256("not-here")}`;
+    const uploaded = new Map<string, Buffer>();
+    const desk = new LinkDesk(async (ask) => ({
+      head: Object.fromEntries((ask.head ?? []).map((key) => [key, key === presentKey])),
+      write: (ask.write ?? []).map((entry) => ({
+        key: entry.key,
+        present: false,
+        target: { mode: "single" as const, storageId: `r2:${entry.key.split("/")[2]}`, url: `https://upload.test/${entry.key}`, headers: {} },
+      })),
+    }), 5);
+    const fakeApi = {
+      async uploadBlob(target: { url: string }, source: Uint8Array | { filePath: string; bytes: number }) {
+        const buf = source instanceof Uint8Array ? Buffer.from(source) : await readFile(source.filePath);
+        uploaded.set(target.url, buf);
+      },
+    } as unknown as AldusApiClient;
+    const bridge = await startBridge({ workspaceId: WORKSPACE, desk, api: fakeApi, spoolDir: spool });
+
+    try {
+      // Batch HEAD returns `{ present: string[] }` matching cloud `r2-bridge.ts` and rejects foreign workspaces.
+      const batchRes = await fetch(`${bridge.url}/o?m=head`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ keys: [presentKey, missingKey, presentKey] }),
+      });
+      expect(batchRes.status).toBe(200);
+      expect(await batchRes.json()).toEqual({ present: [presentKey] });
+
+      const foreignRes = await fetch(`${bridge.url}/o?m=head`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ keys: [`ws/other_ws/${"a".repeat(64)}`] }),
+      });
+      expect(foreignRes.status).toBe(403);
+
+      // Concurrent out-of-order multipart upload (parts 3, 1, 2 sent simultaneously).
+      const chunks = ["first-chunk-", "second-chunk-", "third-chunk!"];
+      const whole = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+      const key = `ws/${WORKSPACE}/${sha256(whole)}`;
+      const base = `${bridge.url}/o/${key.split("/").map(encodeURIComponent).join("/")}?m=parts`;
+      const started = (await (await fetch(base, { method: "POST", headers: { "content-type": "application/pdf" } })).json()) as { uploadId: string };
+
+      const partResults = await Promise.all(
+        [3, 1, 2].map(async (partNumber) => {
+          const body = Buffer.from(chunks[partNumber - 1]!);
+          const res = await fetch(`${base}&u=${encodeURIComponent(started.uploadId)}&p=${partNumber}`, {
+            method: "PUT",
+            headers: { "content-type": "application/octet-stream", "content-length": String(body.length) },
+            body,
+          });
+          expect(res.status).toBe(200);
+          return (await res.json()) as { partNumber: number; etag: string };
+        }),
+      );
+
+      // Duplicate partNumber in complete payload is rejected cleanly without consuming the upload.
+      const dupRes = await fetch(`${base}&u=${encodeURIComponent(started.uploadId)}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ parts: [partResults[0], partResults[0]] }),
+      });
+      expect(dupRes.status).toBe(400);
+
+      const done = await fetch(`${base}&u=${encodeURIComponent(started.uploadId)}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ parts: partResults }),
+      });
+      expect(done.status).toBe(200);
+      expect(await done.json()).toEqual({ key, size: whole.length, etag: sha256(whole) });
+      expect(uploaded.get(`https://upload.test/${key}`)?.toString()).toBe(whole.toString());
+      expect(await readdir(spool)).toEqual([]);
+    } finally {
+      await bridge.close();
+    }
+  });
 });

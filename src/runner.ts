@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { mkdir, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import os from "node:os";
@@ -263,6 +264,61 @@ function systemEnv(env: NodeJS.ProcessEnv): Record<string, string> {
     if (typeof value === "string" && value) out[name] = value;
   }
   return out;
+}
+
+/** Returns the path to an executable if it exists and is runnable; null otherwise. */
+async function executableAt(candidate: string): Promise<string | null> {
+  try {
+    await access(candidate, fsConstants.X_OK);
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+/** Finds a binary on PATH (or Windows `.exe`), returning its full path or null. */
+async function findOnPath(name: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  const pathEnv = env.PATH ?? env.Path ?? "";
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ""] : [""];
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const found = await executableAt(path.join(dir, `${name}${ext}`));
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves a native `matenadar` binary for `LocalMachine`, returning null to stay on WASM.
+ * Honors explicit `MATENADAR_BIN` (with `0`/`wasm`/`false` opting out), else looks for a
+ * revision-pinned binary under `~/.aldus/bin/matenadar-<shortRev>`.
+ */
+async function resolveNativeMatenadar(env: NodeJS.ProcessEnv, revision?: string | null): Promise<string | null> {
+  const explicit = env.MATENADAR_BIN?.trim();
+  if (explicit) {
+    if (/^(0|false|off|wasm|none)$/i.test(explicit)) return null;
+    return executableAt(path.resolve(explicit));
+  }
+  const shortRev = typeof revision === "string" && /^[0-9a-f]{12,40}$/i.test(revision) ? revision.slice(0, 12) : null;
+  const binDir = path.join(aldusHomeDir(env), "bin");
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  if (shortRev) {
+    const pinned = await executableAt(path.join(binDir, `matenadar-${shortRev}${suffix}`));
+    if (pinned) return pinned;
+  }
+  return null;
+}
+
+/** Resolves `pdftoppm` (Poppler) if installed, for fast native PDF rendering and ink checks. */
+async function resolveNativePdftoppm(env: NodeJS.ProcessEnv): Promise<string | null> {
+  const explicit = env.PDFTOPPM_BIN?.trim();
+  if (explicit) {
+    if (/^(0|false|off|none)$/i.test(explicit)) return null;
+    return executableAt(path.resolve(explicit));
+  }
+  return findOnPath("pdftoppm", env);
 }
 
 /** Why `sharp` and `@resvg/resvg-js` can't be loaded from the package at `from`; null when they can. */
@@ -732,6 +788,10 @@ export async function runRunner(options: RunnerOptions): Promise<number> {
       fetch: options.fetch,
       spoolDir: path.join(runnerBundleDir(env), "parts", String(process.pid)),
     });
+    const [nativeMatenadar, nativePdftoppm] = await Promise.all([
+      resolveNativeMatenadar(env, hello.engine?.revision),
+      resolveNativePdftoppm(env),
+    ]);
     const localWord = randomBytes(24).toString("hex");
     const machine = new LocalMachine(
       {
@@ -744,6 +804,9 @@ export async function runRunner(options: RunnerOptions): Promise<number> {
           ALDUS_WORKSPACE: hello.workspaceId,
           ALDUS_ENV: "production",
           MACHINE_MATENADAR_WASM: wasmPath,
+          ...(nativeMatenadar ? { MATENADAR_BIN: nativeMatenadar } : {}),
+          ...(nativePdftoppm ? { PDFTOPPM_BIN: nativePdftoppm } : {}),
+          MACHINE_BRIDGE_PARALLEL_PARTS: "1",
           MACHINE_R2_CACHE_DIR: runnerFilesDir(env),
           MACHINE_WORKER_THREADS: "1",
           ALDUS_NATIVE_FROM: nativeFrom,

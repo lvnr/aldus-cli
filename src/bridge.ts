@@ -1,5 +1,5 @@
-import { createHash, randomBytes, type Hash } from "node:crypto";
-import { createWriteStream } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -214,15 +214,36 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<Uint8Ar
 }
 
 type PartsUpload = {
+  id: string;
   key: string;
   sha256: string;
   contentType: string;
-  file: string;
-  hash: Hash;
-  bytes: number;
-  nextPart: number;
-  busy: boolean;
+  parts: Map<number, { file: string; bytes: number }>;
+  totalBytes: number;
+  inFlightBytes: number;
+  activePuts: number;
+  finishing: boolean;
+  aborted: boolean;
 };
+
+const MAX_BATCH_HEAD = 500;
+const MAX_PART_NUMBER = 10_000;
+
+async function writeChunkSafe(out: ReturnType<typeof createWriteStream>, data: Buffer): Promise<void> {
+  if (out.write(data)) return;
+  await new Promise<void>((resolve, reject) => {
+    const onDrain = () => {
+      out.off("error", onError);
+      resolve();
+    };
+    const onError = (err: Error) => {
+      out.off("drain", onDrain);
+      reject(err);
+    };
+    out.once("drain", onDrain);
+    out.once("error", onError);
+  });
+}
 
 export type BridgeOptions = {
   workspaceId: string;
@@ -311,6 +332,13 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
     sendJson(res, 200, { key: checked.key, size: body.byteLength, etag: checked.sha256 });
   };
 
+  const cleanupUpload = async (upload: PartsUpload): Promise<void> => {
+    const files = [...upload.parts.values()].map((p) => p.file);
+    upload.parts.clear();
+    upload.totalBytes = 0;
+    await Promise.all(files.map((file) => rm(file, { force: true }).catch(() => undefined)));
+  };
+
   const parts = async (req: IncomingMessage, res: ServerResponse, url: URL, checked: Extract<CheckedKey, { ok: true }>): Promise<void> => {
     const uploadId = url.searchParams.get("u");
 
@@ -320,14 +348,16 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
       const id = randomBytes(12).toString("hex");
       await mkdir(options.spoolDir, { recursive: true });
       uploads.set(id, {
+        id,
         key: checked.key,
         sha256: checked.sha256,
         contentType: String(req.headers["content-type"] ?? "") || "application/octet-stream",
-        file: path.join(options.spoolDir, `${id}.part`),
-        hash: createHash("sha256"),
-        bytes: 0,
-        nextPart: 1,
-        busy: false,
+        parts: new Map(),
+        totalBytes: 0,
+        inFlightBytes: 0,
+        activePuts: 0,
+        finishing: false,
+        aborted: false,
       });
       return sendJson(res, 200, { key: checked.key, uploadId: id });
     }
@@ -336,62 +366,159 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
     if (!upload || upload.key !== checked.key) return sendJson(res, 404, { error: "no_such_upload" });
 
     if (req.method === "DELETE") {
+      upload.aborted = true;
       uploads.delete(uploadId);
-      await rm(upload.file, { force: true });
+      if (upload.activePuts === 0) await cleanupUpload(upload);
       return sendJson(res, 200, { key: checked.key, aborted: true });
     }
 
-    if (upload.busy) return sendJson(res, 409, { error: "upload_busy" });
-    upload.busy = true;
+    if (upload.finishing || upload.aborted) return sendJson(res, 409, { error: "upload_busy" });
 
-    try {
-      if (req.method === "PUT") {
-        // The parts are sent one after another, in order: each is added to the end of the waiting file.
-        const partNumber = Number(url.searchParams.get("p"));
-        if (!Number.isInteger(partNumber) || partNumber !== upload.nextPart) return sendJson(res, 400, { error: "invalid_part_number" });
+    if (req.method === "PUT") {
+      const partNumber = Number(url.searchParams.get("p"));
+      if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > MAX_PART_NUMBER) {
+        return sendJson(res, 400, { error: "invalid_part_number" });
+      }
 
-        const out = createWriteStream(upload.file, { flags: "a" });
-        let size = 0;
-        try {
-          for await (const chunk of req) {
-            const data = chunk as Buffer;
-            size += data.byteLength;
-            if (upload.bytes + size > MAX_PARTS_BYTES) throw new BridgeRefusal(413, "too_large");
-            upload.hash.update(data);
-            if (!out.write(data)) await new Promise<void>((resolve) => out.once("drain", resolve));
-          }
-        } finally {
-          out.end();
-          await finished(out).catch(() => undefined);
+      const nonce = randomBytes(4).toString("hex");
+      const partFile = path.join(options.spoolDir, `${upload.id}.p${partNumber}.${nonce}.part`);
+      const out = createWriteStream(partFile, { flags: "w" });
+      let streamError: Error | null = null;
+      out.on("error", (err) => {
+        streamError = err;
+      });
+
+      upload.activePuts += 1;
+      let size = 0;
+      let keepFile = false;
+      try {
+        for await (const chunk of req) {
+          if (streamError) throw streamError;
+          if (upload.aborted || upload.finishing) throw new BridgeRefusal(409, "upload_busy");
+          const data = chunk as Buffer;
+          size += data.byteLength;
+          upload.inFlightBytes += data.byteLength;
+          if (upload.totalBytes + upload.inFlightBytes > MAX_PARTS_BYTES) throw new BridgeRefusal(413, "too_large");
+          await writeChunkSafe(out, data);
         }
-        upload.bytes += size;
-        upload.nextPart += 1;
+        out.end();
+        await finished(out);
+        if (streamError) throw streamError;
+        if (upload.aborted || upload.finishing) throw new BridgeRefusal(409, "upload_busy");
+
+        const previous = upload.parts.get(partNumber);
+        upload.totalBytes += size - (previous?.bytes ?? 0);
+        upload.parts.set(partNumber, { file: partFile, bytes: size });
+        keepFile = true;
+        if (previous) await rm(previous.file, { force: true }).catch(() => undefined);
         return sendJson(res, 200, { partNumber, etag: `${partNumber}-${size}` });
-      }
-
-      if (req.method === "POST") {
-        let said: { parts?: unknown } | null = null;
-        try {
-          said = JSON.parse(new TextDecoder().decode(await readBody(req, 4 * 1024 * 1024)) || "null") as { parts?: unknown } | null;
-        } catch (error) {
-          if (error instanceof BridgeRefusal) throw error;
+      } finally {
+        upload.inFlightBytes -= size;
+        upload.activePuts -= 1;
+        if (!keepFile) {
+          if (!out.destroyed) out.destroy();
+          await rm(partFile, { force: true }).catch(() => undefined);
         }
-        if (!Array.isArray(said?.parts) || said.parts.length === 0) return sendJson(res, 400, { error: "missing_parts" });
-
-        uploads.delete(uploadId);
-        try {
-          if (upload.hash.digest("hex") !== upload.sha256) return sendJson(res, 400, { error: "wrong_bytes" });
-          await store(upload.key, { filePath: upload.file, bytes: upload.bytes }, upload.bytes, upload.contentType);
-          return sendJson(res, 200, { key: upload.key, size: upload.bytes, etag: upload.sha256 });
-        } finally {
-          await rm(upload.file, { force: true });
+        if (upload.aborted && upload.activePuts === 0) {
+          await cleanupUpload(upload);
         }
       }
-
-      return sendJson(res, 405, { error: "method_not_allowed" });
-    } finally {
-      upload.busy = false;
     }
+
+    if (req.method === "POST") {
+      if (upload.activePuts > 0) return sendJson(res, 409, { error: "upload_busy" });
+      upload.finishing = true;
+      let said: { parts?: unknown } | null = null;
+      try {
+        said = JSON.parse(new TextDecoder().decode(await readBody(req, 4 * 1024 * 1024)) || "null") as { parts?: unknown } | null;
+      } catch (error) {
+        upload.finishing = false;
+        if (error instanceof BridgeRefusal) throw error;
+      }
+      if (!Array.isArray(said?.parts) || said.parts.length === 0) {
+        upload.finishing = false;
+        return sendJson(res, 400, { error: "missing_parts" });
+      }
+
+      const seenNumbers = new Set<number>();
+      for (const entry of said.parts) {
+        const n = entry && typeof entry === "object" && "partNumber" in entry ? Number((entry as { partNumber: unknown }).partNumber) : Number.NaN;
+        if (!Number.isInteger(n) || n < 1 || seenNumbers.has(n) || !upload.parts.has(n)) {
+          upload.finishing = false;
+          return sendJson(res, 400, { error: "missing_parts" });
+        }
+        seenNumbers.add(n);
+      }
+      const orderedNumbers = [...seenNumbers].sort((a, b) => a - b);
+
+      uploads.delete(uploadId);
+      const assembledFile = path.join(options.spoolDir, `${upload.id}.assembled`);
+      try {
+        const hash = createHash("sha256");
+        let total = 0;
+        const out = createWriteStream(assembledFile, { flags: "w" });
+        let streamError: Error | null = null;
+        out.on("error", (err) => {
+          streamError = err;
+        });
+        try {
+          for (const partNumber of orderedNumbers) {
+            const part = upload.parts.get(partNumber)!;
+            for await (const chunk of createReadStream(part.file)) {
+              if (streamError) throw streamError;
+              const buf = chunk as Buffer;
+              total += buf.byteLength;
+              if (total > MAX_PARTS_BYTES) throw new BridgeRefusal(413, "too_large");
+              hash.update(buf);
+              await writeChunkSafe(out, buf);
+            }
+          }
+          out.end();
+          await finished(out);
+          if (streamError) throw streamError;
+        } catch (error) {
+          if (!out.destroyed) out.destroy();
+          throw error;
+        }
+
+        if (hash.digest("hex") !== upload.sha256) {
+          await rm(assembledFile, { force: true }).catch(() => undefined);
+          await cleanupUpload(upload);
+          return sendJson(res, 400, { error: "wrong_bytes" });
+        }
+        await store(upload.key, { filePath: assembledFile, bytes: total }, total, upload.contentType);
+        await rm(assembledFile, { force: true }).catch(() => undefined);
+        await cleanupUpload(upload);
+        return sendJson(res, 200, { key: upload.key, size: total, etag: upload.sha256 });
+      } finally {
+        await rm(assembledFile, { force: true }).catch(() => undefined);
+        await cleanupUpload(upload);
+      }
+    }
+
+    return sendJson(res, 405, { error: "method_not_allowed" });
+  };
+
+  const batchHead = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    let body: { keys?: unknown } | null = null;
+    try {
+      body = JSON.parse(new TextDecoder().decode(await readBody(req, 1024 * 1024)) || "null") as { keys?: unknown } | null;
+    } catch (error) {
+      if (error instanceof BridgeRefusal) throw error;
+    }
+    if (!Array.isArray(body?.keys) || body.keys.length > MAX_BATCH_HEAD || !body.keys.every((k): k is string => typeof k === "string")) {
+      return sendJson(res, 400, { error: "invalid_keys" });
+    }
+
+    for (const key of body.keys) {
+      const checked = checkBridgeKey("HEAD", `/o/${key.split("/").map(encodeURIComponent).join("/")}`, options.workspaceId);
+      if (!checked.ok) return sendJson(res, checked.status, { error: checked.error });
+    }
+
+    const unique = [...new Set(body.keys)];
+    const entries = await Promise.all(unique.map(async (key) => [key, await options.desk.head(key)] as const));
+    // Wire contract matches cloud `r2-bridge.ts`: `{ present: string[] }`.
+    return sendJson(res, 200, { present: entries.filter(([, ok]) => ok).map(([key]) => key) });
   };
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -399,6 +526,11 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     // Only the machine server on this computer speaks to the bridge: never a web page (which names its own host, or its origin).
     if (req.headers.host !== `127.0.0.1:${port}` || req.headers.origin !== undefined) return sendJson(res, 403, { error: "forbidden_caller" });
+
+    if (method === "POST" && url.pathname === "/o" && url.searchParams.get("m") === "head") {
+      return batchHead(req, res);
+    }
+
     const checked = checkBridgeKey(method, url.pathname, options.workspaceId);
     if (!checked.ok) return sendJson(res, checked.status, { error: checked.error });
 
@@ -440,7 +572,7 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
     async close() {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      for (const upload of uploads.values()) await rm(upload.file, { force: true });
+      for (const upload of uploads.values()) await cleanupUpload(upload);
       uploads.clear();
     },
   };
