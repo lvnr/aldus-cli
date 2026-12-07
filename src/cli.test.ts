@@ -77,6 +77,8 @@ function createMockAldusServer(options: {
   corruptDownloadPath?: string;
   /** Extra fields on the checkpoint answer (engine, links). */
   checkpointExtras?: Record<string, unknown>;
+  /** Extra fields on a commit's answer (the engine), read at each commit. */
+  commitExtras?: Record<string, unknown>;
   /** The states a build goes through on each GET, ending in its last one. */
   buildStates?: BuildStatus["state"][];
 } = {}) {
@@ -265,6 +267,7 @@ function createMockAldusServer(options: {
         deleted: (body.deleted ?? []).length,
         fileCount: Object.keys(nextFiles).length,
         ...(quietlyBehind ? { changedSince: movedOnSince.sort() } : {}),
+        ...(options.commitExtras ?? {}),
       });
     }
 
@@ -1052,6 +1055,35 @@ describe("@askaldus/cli and the runner's files", () => {
     const otherHome = await makeTempDir("aldus-home-");
     expect((await execCli(["init", plain.bookId], { cwd: other, fetch: plain.fetch, env: { ...env, ALDUS_HOME: otherHome } })).code).toBe(0);
     expect(existsSync(runnerFilesDir({ ALDUS_HOME: otherHome }))).toBe(false);
+  });
+
+  it("builds with the engine Aldus names after a push, not the one of the last pull (7 Dec)", async () => {
+    const home = await makeTempDir("aldus-home-");
+    const dir = await makeTempDir("aldus-book-");
+    const env = { ALDUS_TOKEN: "tok_test_123", ALDUS_HOME: home };
+    const old = { revision: "8e96dcdd2a7cbdf2fdaf474761bc283a8e6aae17", url: "https://mock.aldus.ink/matenadar/8e96dcdd2a7c/" };
+    const now = { revision: "2b71ac55732601f032281977df9d41867732bda9", url: "https://mock.aldus.ink/matenadar/2b71ac557326/" };
+    const commitExtras: Record<string, unknown> = {};
+    const server = createMockAldusServer({
+      initialFiles: { "manuscript/chapter-01.md": { content: "# One\n\nA cat.", contentType: "text/markdown" } },
+      checkpointExtras: { engine: { matenadar: old } },
+      commitExtras,
+    });
+    expect((await execCli(["init", server.bookId], { cwd: dir, fetch: server.fetch, env })).code).toBe(0);
+    const engineHere = async () => (JSON.parse(await readFile(path.join(dir, ".aldus", "book.json"), "utf8")) as { engine: { matenadar: unknown } }).engine.matenadar;
+    expect(await engineHere()).toEqual(old);
+
+    // Aldus moves to a new engine; a push (no pull) takes it from the commit's answer.
+    commitExtras.engine = { matenadar: now };
+    await writeFile(path.join(dir, "manuscript", "chapter-01.md"), "# One\n\nA cat, asleep.");
+    expect((await execCli(["push"], { cwd: dir, fetch: server.fetch, env })).code).toBe(0);
+    expect(await engineHere()).toEqual(now);
+
+    // A server that names none leaves the copy's engine as it was.
+    delete commitExtras.engine;
+    await writeFile(path.join(dir, "manuscript", "chapter-01.md"), "# One\n\nA cat, awake.");
+    expect((await execCli(["push"], { cwd: dir, fetch: server.fetch, env })).code).toBe(0);
+    expect(await engineHere()).toEqual(now);
   });
 
   it("brings in what Aldus changed meanwhile after a push, instead of asking for a pull (7 Dec)", async () => {

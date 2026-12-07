@@ -135,6 +135,8 @@ export type CommitCheckpointSuccess = {
   keptParts?: string[];
   /** What to know, in plain words; never a reason the push failed. */
   warnings?: string[];
+  /** The engine Aldus lays pages out with now (servers since 7 Dec): local builds use it from then on. */
+  engine?: { matenadar?: MatenadarEngineInfo | null } | null;
 };
 
 export type CommitCheckpointConflict = {

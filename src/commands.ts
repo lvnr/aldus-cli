@@ -242,6 +242,22 @@ async function saveBookMeta(dir: string, checkpoint: CheckpointResponse, bookId:
   return meta;
 }
 
+/**
+ * Keeps the engine Aldus names after a push, so the next local build sets the pages as Aldus does. A copy kept the
+ * engine of its last pull: on 7 Dec Aldus moved to Matenadar 0.4.1 and copies that only pushed built with 0.4.0.
+ */
+async function keepServerEngine(dir: string, bookId: string, engine: MatenadarEngineInfo | null | undefined): Promise<void> {
+  if (!engine || typeof engine.revision !== "string" || typeof engine.url !== "string") return;
+  const meta = await readBookMeta(dir);
+  if (!meta || meta.bookId !== bookId) return;
+  const kept = meta.engine?.matenadar;
+  if (kept?.revision === engine.revision && kept.url === engine.url && kept.sha256 === engine.sha256) return;
+  await writePrivateJson(bookMetaPath(dir), {
+    ...meta,
+    engine: { matenadar: { revision: engine.revision, url: engine.url, ...(engine.sha256 ? { sha256: engine.sha256 } : {}) } },
+  });
+}
+
 async function linksOf(dir: string, lock: LockFile): Promise<BookLinks> {
   const meta = await readBookMeta(dir);
   return meta?.bookId === lock.bookId ? meta.links : bookLinksFor(lock.apiUrl, lock.bookId);
@@ -871,6 +887,7 @@ async function cmdPush(args: ParsedArgs, ctx: Ctx): Promise<number> {
   };
   await writeLock(dir, sentLock);
   await seedRunnerFiles(ctx, dir, lock.workspaceId, nextLockFiles);
+  await keepServerEngine(dir, lock.bookId, commitResult.engine?.matenadar).catch(() => undefined);
 
   // What changed in Aldus meanwhile comes in now: every change here was just sent, so nothing here is lost.
   // Before 0.4.1 the answer only said to pull, after a push whose book Aldus had moved on (its settings, a layout).
