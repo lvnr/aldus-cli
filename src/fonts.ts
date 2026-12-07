@@ -126,6 +126,8 @@ export type LibraryFontsResult = {
   had: Set<string>;
   /** The families that could not be had whole, by lower-case name; `partial` when some of their faces were had. */
   unavailable: Map<string, StandIn & { partial: boolean }>;
+  /** The author's own faces Aldus gave (fetched now, or kept on this computer from before), by family as Aldus names it. */
+  own: { family: string; sha256: string }[];
 };
 
 /** A face Aldus has of a family asked for, with a short-lived link to its file; `own` marks one of the author's own fonts. */
@@ -169,9 +171,117 @@ function libraryFontPath(sha256: string, env: NodeJS.ProcessEnv): string {
   return path.join(runnerFilesDir(env), FONT_LIBRARY_WORKSPACE, sha256);
 }
 
-/** Where a build keeps the fonts it finds in a book's folder, and an author's own fonts fetched from Aldus: every later build here reads them. */
+/**
+ * Where the author's own fonts fetched from Aldus are kept, each by its SHA-256. Only a book
+ * whose builds were given a file reads it from here (its `.aldus/fonts.json` names it): a font
+ * kept here never draws another book's pages (7 Dec: an earlier book's Newsreader did).
+ */
 export function fontCacheDir(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(aldusHomeDir(env), "cache", "fonts");
+}
+
+/** An own font kept here by its hash, checked; null when it isn't (or isn't whole). */
+export async function readOwnFace(sha256: string, env: NodeJS.ProcessEnv = process.env): Promise<Uint8Array | null> {
+  if (!/^[0-9a-f]{64}$/.test(sha256)) return null;
+  const buf = await readFile(path.join(fontCacheDir(env), sha256)).catch(() => null);
+  if (!buf) return null;
+  const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  return sha256Hex(bytes) === sha256 ? bytes : null;
+}
+
+/** `.aldus/fonts.json`: the author's own fonts Aldus gave this book's builds, by family, so the next build finds them here. */
+const BOOK_FONTS_PATH = [".aldus", "fonts.json"];
+
+export type BookFontsRecord = { fromAldus: Record<string, string[]> };
+
+export async function readBookFonts(bookDir: string): Promise<BookFontsRecord> {
+  try {
+    const raw = JSON.parse(await readFile(path.join(bookDir, ...BOOK_FONTS_PATH), "utf8")) as { fromAldus?: unknown };
+    const fromAldus: Record<string, string[]> = {};
+    if (raw.fromAldus && typeof raw.fromAldus === "object" && !Array.isArray(raw.fromAldus)) {
+      for (const [family, hashes] of Object.entries(raw.fromAldus as Record<string, unknown>)) {
+        if (Array.isArray(hashes)) fromAldus[family] = hashes.filter((hash): hash is string => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash));
+      }
+    }
+    return { fromAldus };
+  } catch {
+    return { fromAldus: {} };
+  }
+}
+
+/** Keeps the record beside the lock. Never a reason to fail a build. */
+export async function writeBookFonts(bookDir: string, record: BookFontsRecord): Promise<void> {
+  const target = path.join(bookDir, ...BOOK_FONTS_PATH);
+  const partial = `${target}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    await mkdir(path.dirname(target), { recursive: true });
+    const sorted = Object.fromEntries(Object.entries(record.fromAldus).sort(([a], [b]) => a.localeCompare(b)).map(([family, hashes]) => [family, [...new Set(hashes)].sort()]));
+    await writeFile(partial, `${JSON.stringify({ fromAldus: sorted }, null, 2)}\n`);
+    await rename(partial, target);
+  } catch {
+    await rm(partial, { force: true }).catch(() => undefined);
+  }
+}
+
+const sfntTag = (view: DataView, at: number) => String.fromCharCode(view.getUint8(at), view.getUint8(at + 1), view.getUint8(at + 2), view.getUint8(at + 3));
+
+/**
+ * The family names of every face in a font file (OpenType, TrueType or a collection): its
+ * typographic family (name ID 16) and its legacy one (ID 1), the name the layout engine knows
+ * it by. Empty for a file whose names can't be read here (WOFF, WOFF2, a damaged file).
+ */
+export function fontFamiliesOf(data: Uint8Array): string[] {
+  const families = new Set<string>();
+  try {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    if (view.byteLength < 12) return [];
+    let offsets: number[] = [];
+    if (sfntTag(view, 0) === "ttcf") {
+      const count = view.getUint32(8);
+      if (count > 0 && count <= 256 && 12 + count * 4 <= view.byteLength) offsets = Array.from({ length: count }, (_, at) => view.getUint32(12 + at * 4));
+    } else if ([0x00010000, 0x4f54544f, 0x74727565].includes(view.getUint32(0))) {
+      offsets = [0];
+    }
+    for (const offset of offsets) {
+      if (offset + 12 > view.byteLength) continue;
+      const tables = view.getUint16(offset + 4);
+      let name = -1;
+      let length = 0;
+      for (let at = 0; at < tables && offset + 12 + at * 16 + 16 <= view.byteLength; at += 1) {
+        const entry = offset + 12 + at * 16;
+        if (sfntTag(view, entry) === "name") {
+          name = view.getUint32(entry + 8);
+          length = view.getUint32(entry + 12);
+          break;
+        }
+      }
+      if (name < 0 || name + 6 > view.byteLength) continue;
+      const count = view.getUint16(name + 2);
+      const storage = name + view.getUint16(name + 4);
+      const end = Math.min(view.byteLength, name + length);
+      for (let at = 0; at < count; at += 1) {
+        const record = name + 6 + at * 12;
+        if (record + 12 > end) break;
+        const platform = view.getUint16(record);
+        const encoding = view.getUint16(record + 2);
+        const id = view.getUint16(record + 6);
+        const size = view.getUint16(record + 8);
+        const start = storage + view.getUint16(record + 10);
+        if ((id !== 1 && id !== 16) || size === 0 || start + size > view.byteLength) continue;
+        if (platform === 3 && encoding !== 1 && encoding !== 10) continue;
+        if (platform === 1 && encoding !== 0) continue;
+        if (platform !== 0 && platform !== 1 && platform !== 3) continue;
+        let text = "";
+        if (platform === 1) for (let i = 0; i < size; i += 1) text += String.fromCharCode(view.getUint8(start + i));
+        else for (let i = 0; i + 1 < size; i += 2) text += String.fromCharCode(view.getUint16(start + i));
+        text = text.replace(/\0+$/, "").trim();
+        if (text) families.add(text);
+      }
+    }
+  } catch {
+    return [];
+  }
+  return [...families].sort();
 }
 
 async function readKeptFace(face: LibraryFace, env: NodeJS.ProcessEnv): Promise<Uint8Array | null> {
@@ -301,7 +411,7 @@ export async function loadLibraryFonts(
   const env = options.env ?? process.env;
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const library = options.library ?? ALDUS_TYPE_LIBRARY;
-  const result: LibraryFontsResult = { fonts: [], fetched: [], fromAldus: [], had: new Set(), unavailable: new Map() };
+  const result: LibraryFontsResult = { fonts: [], fetched: [], fromAldus: [], had: new Set(), unavailable: new Map(), own: [] };
   const wanted = new Map<string, LibraryFace>();
   // The families this tool's copy of the library doesn't list, by lower-case name: an author's own fonts, if anything.
   const others = new Map<string, string>();
@@ -375,9 +485,11 @@ export async function loadLibraryFonts(
       }
       for (const face of answer.faces) {
         const fits = face && typeof face.family === "string" && typeof face.url === "string" && /^https?:\/\//.test(face.url) && /^[0-9a-f]{64}$/.test(String(face.sha256));
-        // Only what was asked for and isn't here: a file the library pins, or another face of a family named (the author's own).
+        // Only what was asked for and isn't here: a file the library pins, or another face of a family named (the author's own),
+        // never an own file of one of the library's families: the library's faces set those, as in Aldus's own layout.
         const here = wanted.has(face.sha256) && !missing.has(face.sha256);
-        if (fits && !here && (missing.has(face.sha256) || asked.has(face.family.trim().toLowerCase())) && !answered.has(face.sha256)) answered.set(face.sha256, face);
+        const ownOfLibrary = !missing.has(face.sha256) && Boolean(libraryFacesOf(face.family, library));
+        if (fits && !here && !ownOfLibrary && (missing.has(face.sha256) || asked.has(face.family.trim().toLowerCase())) && !answered.has(face.sha256)) answered.set(face.sha256, face);
       }
     }
 
@@ -389,10 +501,19 @@ export async function loadLibraryFonts(
         hadFamilies.add(face.family.toLowerCase());
         return;
       }
+      const own = !pinned && item.own === true;
+      // An own font another build here was given: read from where it was kept, not fetched again.
+      const kept = own ? await readOwnFace(item.sha256, env) : null;
+      if (kept) {
+        await got(face, kept, "here");
+        result.own.push({ family: face.family, sha256: face.sha256 });
+        return;
+      }
       try {
         const bytes = await reach(item.url, FILE_TIMEOUT_MS);
         if (sha256Hex(bytes) !== item.sha256) throw new FetchRefused("a file arrived damaged");
-        await got(face, bytes, "aldus", !pinned && item.own === true);
+        await got(face, bytes, "aldus", own);
+        if (own) result.own.push({ family: face.family, sha256: face.sha256 });
         missing.delete(item.sha256);
       } catch (error) {
         // A library face may still come from its public place; an author's own font has no other.

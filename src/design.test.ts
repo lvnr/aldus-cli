@@ -19,6 +19,7 @@ import {
   replayEdits,
 } from "./design.js";
 import { sha256Hex } from "./lock.js";
+import { runnerFilesDir } from "./file-cache.js";
 import { CLI_USER_AGENT } from "./version.js";
 import { buildLocalPages, fontCacheDir, MATENADAR_WASM_SHORT_REV } from "./wasm.js";
 
@@ -329,6 +330,35 @@ describe("aldus pages build", () => {
     expect(await buildLocalPages(whole.dir, { dpi: 20, pages: [1], env: whole.env })).toMatchObject({ pageCount: 2, designKind: "whole", appliedEdits: 1, skippedEdits: 0 });
   });
 
+  it.skipIf(!WASM || !FONT_DIR)("keeps a ; or ( that follows italic text, as Aldus's own layout does (Matenadar 0.4.1, 7 Dec)", async () => {
+    const after = (text: string) => ({
+      matenadar: "1",
+      meta: { title: "Marks", lang: "en-US" },
+      design: {
+        fonts: { text: ["Courier Prime"] },
+        base: { font: "text", size: 14 },
+        styles: { body: {} },
+        masters: { page: { width: 432, height: 648, margins: { top: 54, bottom: 54, inside: 54, outside: 54 }, style: "body" } },
+      },
+      content: [{ type: "page", id: "p1", master: "page", elements: [{ type: "text", id: "t1", x: 54, y: 54, w: 324, h: 200, valign: "top", blocks: [{ type: "p", id: "a", content: [{ text: "Moby-Dick", italic: true }, text] }] }] }],
+    });
+    const firstPage = async (text: string) => {
+      const { dir, env } = await bookFolder(after(text));
+      await mkdir(path.join(dir, "fonts"), { recursive: true });
+      await copyFile(path.join(FONT_DIR!, "CourierPrime-Regular.ttf"), path.join(dir, "fonts", "CourierPrime-Regular.ttf"));
+      const built = await buildLocalPages(dir, { dpi: 20, pages: [1], env });
+      // The words are drawn (with no face the page is blank, and every page would look alike).
+      expect(built.facesUsed.map((face) => face.family)).toContain("Courier Prime");
+      expect(built.pageCount).toBe(1);
+      return built.fingerprints[0];
+    };
+
+    // Before, the engine read the ";" as the end of the italic run's code and dropped it, so these pages were the same.
+    expect(await firstPage("; or, The Whale")).not.toBe(await firstPage(" or, The Whale"));
+    // And a "(" there stopped the layout ("expected function, found content").
+    expect(await firstPage("(n + 1)/2")).toBeTruthy();
+  });
+
   it.skipIf(!WASM)("never passes a stand-in typeface in silence: it names the family once, in text and in --json, and still lays the pages out", async () => {
     const { dir, env } = await bookFolder(inFigtree());
     const asked: string[] = [];
@@ -489,6 +519,110 @@ describe("aldus pages build", () => {
     expect(old).toMatchObject({ ok: true, standIns: [{ family: "Courier Prime", why: "unknown", detail: "Aldus does not give font files to this tool yet" }] });
     expect(old.fontNote).toContain("Aldus could not be asked for your own fonts (Aldus does not give font files to this tool yet)");
     expect(old.fontNote).not.toMatch(/aldus login|doesn't have/);
+  });
+
+  /** A design in `family`, with a bold heading, so a bold face that shouldn't be there shows on the page. */
+  const withHeading = (family: string) => {
+    const design = setIn(family);
+    design.content = [
+      { type: "page", id: "p1", master: "page", elements: [{ type: "text", id: "t1", x: 54, y: 54, w: 400, h: 100, text: "Trace the moon", style: "h1" }] },
+      { type: "section", id: "s1", master: "page", flow: [{ type: "p", id: "a", text: "Hello shapes and moons. ".repeat(40) }] },
+    ];
+    return design;
+  };
+
+  it.skipIf(!WASM || !FONT_DIR)("sets a book's pages with its own folder's fonts only: another book's never reach them (7 Dec)", async () => {
+    const regular = new Uint8Array(await readFile(path.join(FONT_DIR!, "CourierPrime-Regular.ttf")));
+    const first = await bookFolder(withHeading("Courier Prime"));
+    await mkdir(path.join(first.dir, "design", "fonts"), { recursive: true });
+    await writeFile(path.join(first.dir, "design", "fonts", "CourierPrime-Regular.ttf"), regular);
+
+    const said = await cli(["pages", "build", "--dpi", "20"], first.dir, first.env);
+    expect(said.code).toBe(0);
+    expect(said.stdout).toContain("Typefaces: Courier Prime (only in this folder, design/fonts/CourierPrime-Regular.ttf).");
+    expect(said.stdout).toContain("Courier Prime is set from this folder's font files, which Aldus's own layout doesn't have: add it in Aldus (Settings → Fonts)");
+    // Nothing of the folder is kept where another book's build reads.
+    expect(existsSync(path.join(fontCacheDir(first.env), sha256Hex(regular)))).toBe(false);
+
+    // Another book on this computer, in the same typeface, with no font file of its own: a stand-in, said so.
+    const second = await bookFolder(withHeading("Courier Prime"));
+    const other = await buildLocalPages(second.dir, { dpi: 20, env: first.env });
+    expect(other.standIns).toEqual([{ family: "Courier Prime", why: "unknown" }]);
+    expect(other.facesUsed.map((face) => face.family)).not.toContain("Courier Prime");
+
+    // A font left by an older tool where every book's build read it (0.4.0 kept them all there) is never read either.
+    await mkdir(fontCacheDir(first.env), { recursive: true });
+    await writeFile(path.join(fontCacheDir(first.env), sha256Hex(regular)), regular);
+    const stale = await buildLocalPages(second.dir, { dpi: 20, env: first.env });
+    expect(stale.standIns).toEqual([{ family: "Courier Prime", why: "unknown" }]);
+    expect(stale.fingerprints).toEqual(other.fingerprints);
+  });
+
+  it.skipIf(!WASM || !FONT_DIR)("never lets a font file replace one of Aldus's own typefaces: the pages are set as Aldus sets them (7 Dec)", async () => {
+    const regular = new Uint8Array(await readFile(path.join(FONT_DIR!, "CourierPrime-Regular.ttf")));
+    const bold = new Uint8Array(await readFile(path.join(FONT_DIR!, "CourierPrime-Bold.ttf")));
+    // Aldus's type library, as a test gives it: Courier Prime, its regular face only, kept where the runner keeps the library.
+    const typeLibrary = { faces: [["Courier Prime", sha256Hex(regular), regular.length, ""]] as unknown as typeof import("./type-library.js").TYPE_LIBRARY_FACES, zips: {} };
+    const keepLibrary = async (env: NodeJS.ProcessEnv) => {
+      await mkdir(path.join(runnerFilesDir(env), "aldus-fonts"), { recursive: true });
+      await writeFile(path.join(runnerFilesDir(env), "aldus-fonts", sha256Hex(regular)), regular);
+    };
+    const offline: typeof fetch = async () => {
+      throw new TypeError("fetch failed");
+    };
+
+    // What Aldus's own layout is given: the library's faces of the families the design names, and nothing else.
+    const clean = await bookFolder(withHeading("Courier Prime"));
+    await keepLibrary(clean.env);
+    const asAldus = await buildLocalPages(clean.dir, { dpi: 20, env: clean.env, typeLibrary, fetch: offline });
+    expect(asAldus).toMatchObject({ standIns: [], fontsLeftOut: [], fontSources: [{ family: "Courier Prime", from: "library" }] });
+    expect([...new Set(asAldus.facesUsed.map((face) => face.weight))]).toEqual([400]);
+
+    // A folder holding another file of that family (here its bold, which the library hasn't got), and a cache an older
+    // tool filled from another book: the library's faces still set it, the folder's is left out and said so.
+    const crowded = await bookFolder(withHeading("Courier Prime"));
+    await keepLibrary(crowded.env);
+    await mkdir(path.join(crowded.dir, "fonts"), { recursive: true });
+    await writeFile(path.join(crowded.dir, "fonts", "CourierPrime-Bold.ttf"), bold);
+    await mkdir(fontCacheDir(crowded.env), { recursive: true });
+    await writeFile(path.join(fontCacheDir(crowded.env), sha256Hex(bold)), bold);
+    const built = await buildLocalPages(crowded.dir, { dpi: 20, env: crowded.env, typeLibrary, fetch: offline });
+    expect(built).toMatchObject({
+      standIns: [],
+      fontsLeftOut: [{ file: "fonts/CourierPrime-Bold.ttf", families: ["Courier Prime"] }],
+      fontSources: [{ family: "Courier Prime", from: "library" }],
+    });
+    expect([...new Set(built.facesUsed.map((face) => face.weight))]).toEqual([400]);
+    // The same pages as Aldus's: page for page.
+    expect(built.fingerprints).toEqual(asAldus.fingerprints);
+
+    // Without the library's word for it, the bold file would have set the heading: the check above is a real one.
+    const unchecked = await buildLocalPages(crowded.dir, { dpi: 20, env: crowded.env, typeLibrary: { faces: [] as unknown as typeof typeLibrary.faces, zips: {} }, fetch: offline });
+    expect(unchecked.facesUsed.map((face) => face.weight)).toContain(700);
+  });
+
+  it.skipIf(!WASM || !FONT_DIR)("says which folder font it left out, and why, in the build's answer", async () => {
+    // Cormorant Garamond is one of Aldus's typefaces; this file of it is not one of the library's own.
+    const { dir, env } = await bookFolder(setIn("Cormorant Garamond"));
+    await mkdir(path.join(dir, "fonts"), { recursive: true });
+    await copyFile(path.join(FONT_DIR!, "CormorantGaramond-VF.ttf"), path.join(dir, "fonts", "CormorantGaramond-VF.ttf"));
+    const offline: typeof fetch = async () => {
+      throw new TypeError("fetch failed");
+    };
+
+    const said = await cli(["pages", "build", "--dpi", "20"], dir, env, offline);
+    expect(said.code).toBe(0);
+    expect(said.stdout).toContain("Left out fonts/CormorantGaramond-VF.ttf: Cormorant Garamond is one of Aldus's own typefaces, so the type library's faces set it, here as in Aldus.");
+    // Offline, the library's own files can't be fetched: a stand-in, said so, never the folder's file of another cut.
+    expect(said.stdout).toContain("These pages use a stand-in for Cormorant Garamond");
+  });
+
+  it("reads the family names a font file gives, as the layout engine knows them", async () => {
+    if (!FONT_DIR) return;
+    const { fontFamiliesOf } = await import("./fonts.js");
+    expect(fontFamiliesOf(new Uint8Array(await readFile(path.join(FONT_DIR, "CourierPrime-Bold.ttf"))))).toEqual(["Courier Prime"]);
+    expect(fontFamiliesOf(new Uint8Array(await readFile(path.join(FONT_DIR, "CormorantGaramond-VF.ttf"))))).toContain("Cormorant Garamond");
+    expect(fontFamiliesOf(new TextEncoder().encode("not a font"))).toEqual([]);
   });
 
   // Asks the real public font sources: run with ALDUS_TEST_NETWORK=1.

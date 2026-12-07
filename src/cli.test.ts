@@ -10,7 +10,6 @@ import { promisify } from "node:util";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const REPO_ROOT = path.resolve(PKG_ROOT, "..", "..");
 
 import { agentsMarkdown, NO_LEAK_RULE } from "./agents.js";
 import {
@@ -210,7 +209,15 @@ function createMockAldusServer(options: {
       const body = JSON.parse(String(init?.body ?? "{}")) as CommitCheckpointInput;
       commitCalls.push(body);
 
-      if (body.baseRevision !== book.revision) {
+      // Files Aldus changed by itself since the push's base, as the real one does (its settings, a layout): a push that
+      // doesn't touch them goes through, and is told of them.
+      const movedOnSince = [...movedOn.entries()].filter(([, rev]) => rev > body.baseRevision).map(([filePath]) => filePath);
+      const quietlyBehind =
+        body.baseRevision < book.revision &&
+        movedOnSince.length > 0 &&
+        book.revision - body.baseRevision === new Set([...movedOn.entries()].filter(([, rev]) => rev > body.baseRevision).map(([, rev]) => rev)).size &&
+        !body.put.some((file) => movedOnSince.includes(file.path));
+      if (body.baseRevision !== book.revision && !quietlyBehind) {
         return Response.json(
           {
             ok: false,
@@ -257,6 +264,7 @@ function createMockAldusServer(options: {
         put: body.put.length,
         deleted: (body.deleted ?? []).length,
         fileCount: Object.keys(nextFiles).length,
+        ...(quietlyBehind ? { changedSince: movedOnSince.sort() } : {}),
       });
     }
 
@@ -306,6 +314,13 @@ function createMockAldusServer(options: {
     return new Response(`Unhandled mock route: ${method} ${url}`, { status: 404 });
   };
 
+  /** Aldus changing files by itself (a revision of its own, as when the book's settings change): a push on an older base still goes through. */
+  const movedOn = new Map<string, number>();
+  function serverMovesOn(updates: Record<string, { content: string | Uint8Array; contentType: string } | null>) {
+    serverAdvance(updates);
+    for (const filePath of Object.keys(updates)) movedOn.set(filePath, book.revision);
+  }
+
   /** Helper to mutate server state directly (simulating another contributor pushing a revision). */
   function serverAdvance(
     updates: Record<string, { content: string | Uint8Array; contentType: string } | null>,
@@ -343,6 +358,7 @@ function createMockAldusServer(options: {
     fetch: fetchMock,
     buildPolls,
     serverAdvance,
+    serverMovesOn,
     setCorruptDownloadPath(p: string | null) {
       corruptPath = p;
     },
@@ -823,14 +839,23 @@ describe("@askaldus/cli local-first workflow", () => {
     expect(receivedParts.get(3)?.byteLength).toBe(5);
   });
 
-  it("renders real local pages via public/matenadar/<rev>/matenadar.wasm and caches fonts + previews", async () => {
-    const realWasm = path.join(REPO_ROOT, "public", "matenadar", MATENADAR_WASM_SHORT_REV, "matenadar.wasm");
-    const fontA = path.join(REPO_ROOT, "public", "social", "fonts", "CourierPrime-Regular.ttf");
-    const fontB = path.join(REPO_ROOT, "public", "social", "fonts", "CormorantGaramond-VF.ttf");
+  // The engine and two open fonts, where this computer has them: `ALDUS_TEST_WASM` / `ALDUS_TEST_FONT_DIR`, the tool's own
+  // cache, or a platform checkout beside this one. (Until 7 Dec this looked for them where the tool lived inside the
+  // platform's repository, and quietly did nothing.)
+  const REAL_WASM = [
+    process.env.ALDUS_TEST_WASM ?? "",
+    path.join(os.homedir(), ".aldus", "cache", "wasm", MATENADAR_WASM_SHORT_REV, "matenadar.wasm"),
+    path.join(PKG_ROOT, "..", "platform", "public", "matenadar", MATENADAR_WASM_SHORT_REV, "matenadar.wasm"),
+  ].find((candidate) => candidate && existsSync(candidate));
+  const REAL_FONTS = [process.env.ALDUS_TEST_FONT_DIR ?? "", path.join(PKG_ROOT, "..", "platform", "public", "social", "fonts")].find(
+    (dir) => dir && existsSync(path.join(dir, "CourierPrime-Regular.ttf")) && existsSync(path.join(dir, "Caveat-VF.ttf")),
+  );
 
-    if (!existsSync(realWasm) || !existsSync(fontA) || !existsSync(fontB)) {
-      return;
-    }
+  it.skipIf(!REAL_WASM || !REAL_FONTS)("renders real local pages with the folder's own fonts, for this book only, and keeps the previews", async () => {
+    const realWasm = REAL_WASM!;
+    const fontA = path.join(REAL_FONTS!, "CourierPrime-Regular.ttf");
+    // Two families Aldus's type library hasn't got: the folder's own files set them.
+    const fontB = path.join(REAL_FONTS!, "Caveat-VF.ttf");
 
     const dir = await makeTempDir("aldus-wasm-book-");
     const home = await makeTempDir("aldus-wasm-home-");
@@ -839,14 +864,14 @@ describe("@askaldus/cli local-first workflow", () => {
     await mkdir(path.join(dir, "design"), { recursive: true });
     await mkdir(path.join(dir, "fonts"), { recursive: true });
     await copyFile(fontA, path.join(dir, "fonts", "CourierPrime-Regular.ttf"));
-    await copyFile(fontB, path.join(dir, "fonts", "CormorantGaramond-VF.ttf"));
+    await copyFile(fontB, path.join(dir, "fonts", "Caveat-VF.ttf"));
 
     const doc = {
       matenadar: "1",
       meta: { title: "Local First Smoke Test", author: "Aldus CLI", lang: "en-US" },
       design: {
         colors: { ink: "#1d1b19" },
-        fonts: { text: ["Courier Prime"], display: "Cormorant Garamond" },
+        fonts: { text: ["Courier Prime"], display: "Caveat" },
         base: { font: "text", size: 10.5, line_height: 1.4, color: "ink" },
         styles: {
           body: { align: "justify", indent: "1.2em", hyphenate: true },
@@ -893,7 +918,7 @@ describe("@askaldus/cli local-first workflow", () => {
     expect(built.fingerprints[0]).toBeTruthy();
     expect(built.missingFiles).toEqual([]);
     expect(built.facesUsed.map((f) => f.family)).toEqual(
-      expect.arrayContaining(["Courier Prime", "Cormorant Garamond"]),
+      expect.arrayContaining(["Courier Prime", "Caveat"]),
     );
 
     const png1 = await readFile(path.join(dir, "build", "preview", "page-001.png"));
@@ -902,9 +927,13 @@ describe("@askaldus/cli local-first workflow", () => {
     const svg1 = await readFile(path.join(dir, "build", "preview", "page-001.svg"), "utf8");
     expect(svg1).toContain("<svg");
 
-    // Verify fonts were cached into $ALDUS_HOME/cache/fonts/<sha256>
+    // The folder's fonts set this book's pages, and only this book's: none is kept where another book's build would read it.
     const cachedShaA = sha256Hex(new Uint8Array(await readFile(fontA)));
-    expect(existsSync(path.join(fontCacheDir(env), cachedShaA))).toBe(true);
+    expect(existsSync(path.join(fontCacheDir(env), cachedShaA))).toBe(false);
+    expect(built.fontSources).toEqual([
+      { family: "Caveat", from: "folder", files: ["fonts/Caveat-VF.ttf"] },
+      { family: "Courier Prime", from: "folder", files: ["fonts/CourierPrime-Regular.ttf"] },
+    ]);
 
     // Verify `aldus pages build` and `aldus look 1` CLI commands
     const cliBuild = await execCli(["pages", "build", "--dpi", "72", "--json"], { cwd: dir, env, fetch: offline });
@@ -1023,6 +1052,53 @@ describe("@askaldus/cli and the runner's files", () => {
     const otherHome = await makeTempDir("aldus-home-");
     expect((await execCli(["init", plain.bookId], { cwd: other, fetch: plain.fetch, env: { ...env, ALDUS_HOME: otherHome } })).code).toBe(0);
     expect(existsSync(runnerFilesDir({ ALDUS_HOME: otherHome }))).toBe(false);
+  });
+
+  it("brings in what Aldus changed meanwhile after a push, instead of asking for a pull (7 Dec)", async () => {
+    const home = await makeTempDir("aldus-home-");
+    const dir = await makeTempDir("aldus-book-");
+    const env = { ALDUS_TOKEN: "tok_test_123", ALDUS_HOME: home };
+    const settings = JSON.stringify({ bookId: "book_test_01", settings: { "setting:trim": { value: "8.5x11", hash: "h", version: 1 } } });
+    const server = createMockAldusServer({
+      initialFiles: {
+        "manuscript/chapter-01.md": { content: "# One\n\nA cat.", contentType: "text/markdown" },
+        ".aldus/settings.json": { content: settings, contentType: "application/json" },
+      },
+    });
+    expect((await execCli(["init", server.bookId], { cwd: dir, fetch: server.fetch, env })).code).toBe(0);
+
+    // The book's settings change in Aldus (the trim, set through the connector) and its layout makes new pages.
+    const changed = JSON.stringify({ bookId: "book_test_01", settings: { "setting:trim": { value: "5x8", hash: "i", version: 2 } } });
+    server.serverMovesOn({
+      ".aldus/settings.json": { content: changed, contentType: "application/json" },
+      "design/interior-pages.json": { content: "{\"pages\":3}", contentType: "application/json" },
+    });
+
+    await writeFile(path.join(dir, "manuscript", "chapter-01.md"), "# One\n\nA cat, asleep.");
+    const push = await execCli(["push"], { cwd: dir, fetch: server.fetch, env });
+    expect(push.code).toBe(0);
+    expect(push.stdout).toContain("Sent to Aldus as version 2: 1 file new or changed, 0 removed.");
+    expect(push.stdout).toContain("Brought in Aldus's newer copies of 2 files (.aldus/settings.json, design/interior-pages.json).");
+    expect(push.stdout).not.toContain("aldus pull");
+
+    // The copy is Aldus's latest, settings and all: nothing to pull, nothing to send.
+    expect(await readFile(path.join(dir, ".aldus", "settings.json"), "utf8")).toBe(changed);
+    expect(await readFile(path.join(dir, "design", "interior-pages.json"), "utf8")).toBe("{\"pages\":3}");
+    const pull = JSON.parse((await execCli(["pull", "--json"], { cwd: dir, fetch: server.fetch, env })).stdout);
+    expect(pull).toMatchObject({ ok: true, downloaded: [], removed: [] });
+    expect((await execCli(["status", "--check-clean"], { cwd: dir, fetch: server.fetch, env })).code).toBe(0);
+
+    // Where it can't bring them in (the address can't be read now), it still says to pull.
+    server.serverMovesOn({ ".aldus/settings.json": { content: settings, contentType: "application/json" } });
+    await writeFile(path.join(dir, "manuscript", "chapter-01.md"), "# One\n\nA cat, awake.");
+    const failing: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if ((init?.method ?? "GET") === "GET" && url.pathname === `/api/books/${server.bookId}/checkpoint`) return new Response("unavailable", { status: 503 });
+      return server.fetch(input, init);
+    };
+    const again = await execCli(["push"], { cwd: dir, fetch: failing, env });
+    expect(again.code).toBe(0);
+    expect(again.stdout).toContain("Aldus has newer copies of 1 file (.aldus/settings.json): run `aldus pull` before you go on.");
   });
 });
 

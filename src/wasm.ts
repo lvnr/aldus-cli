@@ -12,11 +12,11 @@ import {
   readPageDesign,
   replayEdits,
 } from "./design.js";
-import { type AskAldusForFonts, familiesIn, familiesNotFound, fontCacheDir, libraryFacesOf, loadLibraryFonts, plainFontIssues, type StandIn, standInNote, type TypeLibrary } from "./fonts.js";
-import { sha256Hex } from "./lock.js";
+import { ALDUS_TYPE_LIBRARY, type AskAldusForFonts, familiesIn, familiesNotFound, fontCacheDir, fontFamiliesOf, libraryFacesOf, loadLibraryFonts, plainFontIssues, readBookFonts, readOwnFace, type StandIn, standInNote, type TypeLibrary, writeBookFonts } from "./fonts.js";
+import { readLock, sha256Hex } from "./lock.js";
 
 /** Matches `src/vision/engine/revision.ts` (`public/matenadar/<first 12>/matenadar.wasm`). */
-export const MATENADAR_WASM_REVISION = "8e96dcdd2a7cbdf2fdaf474761bc283a8e6aae17";
+export const MATENADAR_WASM_REVISION = "2b71ac55732601f032281977df9d41867732bda9";
 export const MATENADAR_WASM_SHORT_REV = MATENADAR_WASM_REVISION.slice(0, 12);
 export const SOFT_PPI = 200;
 
@@ -248,39 +248,6 @@ export function wasmCachePath(
 
 export { fontCacheDir };
 
-/** Reads a cached font from `~/.aldus/cache/fonts/<sha256>`, verifying its hash. */
-export async function readCachedFont(
-  sha256: string,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<Uint8Array | null> {
-  const target = path.join(fontCacheDir(env), sha256);
-  try {
-    const buf = await readFile(target);
-    const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    return sha256Hex(bytes) === sha256 ? bytes : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Atomically stores a font in `~/.aldus/cache/fonts/<sha256>` for reuse across books. */
-export async function writeCachedFont(
-  bytes: Uint8Array,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<string> {
-  const digest = sha256Hex(bytes);
-  const dir = fontCacheDir(env);
-  const target = path.join(dir, digest);
-
-  if (await fileExists(target)) return digest;
-
-  await mkdir(dir, { recursive: true });
-  const tmp = path.join(dir, `.${digest}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);
-  await writeFile(tmp, bytes);
-  await rename(tmp, target);
-  return digest;
-}
-
 export type ResolveWasmOptions = {
   wasmPath?: string;
   cwd?: string;
@@ -450,15 +417,22 @@ async function collectFontFilesInDir(dir: string, out: string[]): Promise<void> 
   }
 }
 
-async function loadWorkspaceAndCachedFonts(
+/** A font file of the book's own folder: it draws this book's pages only, and is never kept for another book. */
+export type FolderFont = { file: string; sha256: string; bytes: Uint8Array; families: string[] };
+
+/**
+ * The font files of the book's own folder (`--font-dir`, the folders the design names, `fonts/`,
+ * `design/fonts/`, `assets/fonts/`), each once, by its path in the folder. Read for this build
+ * only: before 0.4.1 every one was also kept in `~/.aldus/cache/fonts/` and every later build
+ * of any book loaded all of them, so one book's Newsreader set another's pages (7 Dec).
+ */
+export async function bookFolderFonts(
   bookDir: string,
   docFontDirs: readonly string[],
   extraFontDirs: readonly string[],
-  env: NodeJS.ProcessEnv,
-): Promise<{ loadedCount: number; cachedCount: number; buffers: Uint8Array[]; hashes: Set<string> }> {
+): Promise<FolderFont[]> {
   const seenHashes = new Set<string>();
-  const buffers: Uint8Array[] = [];
-  let cachedCount = 0;
+  const found: FolderFont[] = [];
 
   const candidateDirs = [
     ...extraFontDirs.map((d) => path.resolve(bookDir, d)),
@@ -477,34 +451,33 @@ async function loadWorkspaceAndCachedFonts(
   }
 
   for (const file of fontFiles) {
-    const buf = await readFile(file);
+    const buf = await readFile(file).catch(() => null);
+    if (!buf) continue;
     const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
     const digest = sha256Hex(bytes);
     if (seenHashes.has(digest)) continue;
     seenHashes.add(digest);
-    buffers.push(bytes);
-    await writeCachedFont(bytes, env).catch(() => undefined);
+    const rel = path.relative(bookDir, file).split(path.sep).join("/");
+    found.push({ file: rel.startsWith("..") ? file : rel, sha256: digest, bytes, families: fontFamiliesOf(bytes) });
   }
 
-  // Also load any fonts already cached in `~/.aldus/cache/fonts/<sha256>`.
-  const cacheDir = fontCacheDir(env);
-  try {
-    const cachedEntries = await readdir(cacheDir, { withFileTypes: true });
-    for (const entry of cachedEntries) {
-      if (!entry.isFile() || !/^[0-9a-f]{64}$/.test(entry.name)) continue;
-      if (seenHashes.has(entry.name)) continue;
-      const bytes = await readCachedFont(entry.name, env);
-      if (!bytes) continue;
-      seenHashes.add(entry.name);
-      buffers.push(bytes);
-      cachedCount += 1;
-    }
-  } catch {
-    // Cache directory does not exist yet.
-  }
-
-  return { loadedCount: buffers.length, cachedCount, buffers, hashes: seenHashes };
+  return found;
 }
+
+/** Where a family the pages are drawn in came from. */
+export type FontSource = {
+  family: string;
+  /** `library`: Aldus's type library. `aldus`: the author's own fonts in Aldus. `folder`: this book's folder only (`files`). `stand-in`: none of its own was here. */
+  from: "library" | "aldus" | "folder" | "stand-in";
+  files?: string[];
+};
+
+/** A font file of the book's folder that was left out, and why. */
+export type FontLeftOut = {
+  file: string;
+  /** The families of Aldus's type library it has: the library's own faces draw them, here as in Aldus. */
+  families: string[];
+};
 
 export type PreviewPageEntry = {
   page: number;
@@ -536,6 +509,10 @@ export type PreviewManifest = {
   fontsFetched?: string[];
   /** Those of them that came from Aldus, signed in; the rest came from their public sources. */
   fontsFromAldus?: string[];
+  /** Where each family the pages are drawn in came from (`stand-in`: none of its own was here). */
+  fontSources?: FontSource[];
+  /** The folder's font files left out: their families are Aldus's own, which always draw them. */
+  fontsLeftOut?: FontLeftOut[];
 };
 
 export type BuildLocalPagesOptions = {
@@ -683,54 +660,107 @@ export async function buildLocalPages(
     engine.addFile(assetName, bytes);
   }
 
-  const fontSet = await loadWorkspaceAndCachedFonts(
-    rootDir,
-    referenced.fonts,
-    options.fontDirs ?? [],
-    env,
-  );
-  for (const fontBytes of fontSet.buffers) {
-    try {
-      engine.addFont(fontBytes);
-    } catch {
-      // Ignore corrupt or unsupported font files in cache/workspace
-    }
-  }
-
-  // Aldus's type library: every face of each family the design names, as Aldus's own layout takes them.
-  // Signed in, also the author's own fonts in Aldus, for a family the folder's and the cache's files don't have.
+  /*
+   * The faces, in the order Aldus's own layout adds them, so the same document is set the same way here
+   * and there. The layout engine draws a family's style with the first face added that fits it best, so:
+   *   1. Aldus's type library first: a family it has is always drawn with its faces, whatever else this
+   *      computer holds. A font file of the same family can never replace them.
+   *   2. This book's own folder: its font files, for this book only (one of a library family is left out).
+   *   3. The author's own fonts in Aldus: kept here for this book from an earlier build, else asked of Aldus.
+   */
   const named = familiesIn(design.document);
+  const hashes = new Set<string>();
   const askedOfLibrary = new Set<string>();
   const fontsFetched: string[] = [];
   const fontsFromAldus: string[] = [];
   const hadOf = new Set<string>();
   const notHad = new Map<string, StandIn & { partial: boolean }>();
+  const sources = new Map<string, FontSource>();
+  const fontsLeftOut: FontLeftOut[] = [];
+  const isLibraryFamily = (family: string) => Boolean(libraryFacesOf(family, options.typeLibrary));
+  const from = (family: string, source: FontSource["from"], file?: string) => {
+    const key = family.trim().toLowerCase();
+    const held = sources.get(key);
+    if (held && held.from !== source) return;
+    const files = file ? [...new Set([...(held?.files ?? []), file])].sort() : held?.files;
+    sources.set(key, { family: held?.family ?? family.trim(), from: source, ...(files ? { files } : {}) });
+  };
+  const addFace = (sha256: string, bytes: Uint8Array): boolean => {
+    if (hashes.has(sha256)) return false;
+    hashes.add(sha256);
+    try {
+      engine.addFont(bytes);
+      return true;
+    } catch {
+      // A file the engine can't read is left out; its family is then named as not drawn.
+      return false;
+    }
+  };
+  const bookFonts = await readBookFonts(rootDir);
+  const ownGiven: { family: string; sha256: string }[] = [];
   const addLibraryFonts = async (families: readonly string[]): Promise<boolean> => {
     const held = options.aldusFonts ? new Set(engine.families().map((family) => family.toLowerCase())) : null;
     const fresh = families.filter(
-      (family) => !askedOfLibrary.has(family.toLowerCase()) && (libraryFacesOf(family, options.typeLibrary) || (held && !held.has(family.trim().toLowerCase()))),
+      (family) => !askedOfLibrary.has(family.toLowerCase()) && (isLibraryFamily(family) || (held && !held.has(family.trim().toLowerCase()))),
     );
     for (const family of fresh) askedOfLibrary.add(family.toLowerCase());
     if (fresh.length === 0) return false;
 
-    const library = await loadLibraryFonts(fresh, { env, fetch: options.fetch, library: options.typeLibrary, aldus: options.aldusFonts, have: new Set(fontSet.hashes) });
+    const library = await loadLibraryFonts(fresh, { env, fetch: options.fetch, library: options.typeLibrary, aldus: options.aldusFonts, have: new Set(hashes) });
     let added = false;
     for (const face of library.fonts) {
-      if (fontSet.hashes.has(face.sha256)) continue;
-      fontSet.hashes.add(face.sha256);
-      try {
-        engine.addFont(face.bytes);
-        added = true;
-      } catch {
-        // A file the engine can't read is left out; its family is then named as not drawn.
-      }
+      if (addFace(face.sha256, face.bytes)) added = true;
     }
+    for (const key of library.had) {
+      const family = fresh.find((name) => name.trim().toLowerCase() === key) ?? key;
+      if (isLibraryFamily(family)) from(libraryFacesOf(family, options.typeLibrary)![0]!.family, "library");
+    }
+    for (const face of library.own) from(face.family, "aldus");
+    ownGiven.push(...library.own);
     fontsFetched.push(...library.fetched);
     fontsFromAldus.push(...library.fromAldus);
     for (const key of library.had) hadOf.add(key);
     for (const [key, item] of library.unavailable) notHad.set(key, item);
     return added;
   };
+
+  // 1. Aldus's type library.
+  await addLibraryFonts(named.filter(isLibraryFamily));
+
+  // 2. This book's folder. `aldus pull` puts the author's own fonts in Aldus in its fonts/, as the lock says.
+  const lock = await readLock(rootDir).catch(() => null);
+  const pulledFonts = new Set(Object.entries(lock?.files ?? {}).filter(([file]) => file.startsWith("fonts/")).map(([, entry]) => entry.sha256));
+  const libraryFace = new Map((options.typeLibrary ?? ALDUS_TYPE_LIBRARY).faces.map(([family, sha256]) => [sha256, family]));
+  for (const font of await bookFolderFonts(rootDir, referenced.fonts, options.fontDirs ?? [])) {
+    // One of the library's own files (its hash says so) is the library's face, wherever it lies.
+    const asLibrary = libraryFace.get(font.sha256);
+    if (asLibrary) {
+      if (addFace(font.sha256, font.bytes)) {
+        from(asLibrary, "library");
+        hadOf.add(asLibrary.toLowerCase());
+      }
+      continue;
+    }
+    const standard = font.families.filter(isLibraryFamily);
+    if (standard.length > 0) {
+      fontsLeftOut.push({ file: font.file, families: [...new Set(standard.map((family) => libraryFacesOf(family, options.typeLibrary)![0]!.family))].sort() });
+      continue;
+    }
+    if (addFace(font.sha256, font.bytes)) for (const family of font.families) from(family, pulledFonts.has(font.sha256) ? "aldus" : "folder", font.file);
+  }
+
+  // 3. The author's own fonts in Aldus: those Aldus gave this book before, kept here, then Aldus for the rest.
+  const heldNow = new Set(engine.families().map((family) => family.toLowerCase()));
+  for (const family of named) {
+    const kept = Object.entries(bookFonts.fromAldus).find(([name]) => name.toLowerCase() === family.trim().toLowerCase());
+    if (!kept || heldNow.has(family.trim().toLowerCase()) || isLibraryFamily(family)) continue;
+    const faces = await Promise.all(kept[1].map(async (sha256) => ({ sha256, bytes: await readOwnFace(sha256, env) })));
+    if (faces.some((face) => !face.bytes)) continue;
+    for (const face of faces) addFace(face.sha256, face.bytes!);
+    from(kept[0], "aldus");
+    askedOfLibrary.add(family.toLowerCase());
+    hadOf.add(family.trim().toLowerCase());
+  }
   await addLibraryFonts(named);
   lap("assets");
 
@@ -792,6 +822,19 @@ export async function buildLocalPages(
   const spreads = engine.spreads();
   const fingerprints = engine.fingerprint();
   const facesUsed = engine.fontsUsed();
+  // Where each family the pages are drawn in came from; a family with none of its own is a stand-in.
+  const fontSources: FontSource[] = [...new Set(facesUsed.map((face) => face.family))]
+    .sort((a, b) => a.localeCompare(b))
+    .map((family): FontSource => sources.get(family.toLowerCase()) ?? { family, from: isLibraryFamily(family) ? "library" : "stand-in" });
+  // The author's own fonts Aldus gave this book: kept for its next builds, for this book only.
+  if (ownGiven.length > 0) {
+    const record = { fromAldus: { ...bookFonts.fromAldus } };
+    for (const face of ownGiven) {
+      const key = Object.keys(record.fromAldus).find((name) => name.toLowerCase() === face.family.toLowerCase()) ?? face.family;
+      record.fromAldus[key] = [...new Set([...(record.fromAldus[key] ?? []), face.sha256])];
+    }
+    await writeBookFonts(rootDir, record);
+  }
   lap("layout");
 
   const previewDir = path.resolve(rootDir, options.outDir ?? path.join("build", "preview"));
@@ -850,6 +893,8 @@ export async function buildLocalPages(
     fontNote: standInNote(standIns),
     fontsFetched: [...new Set(fontsFetched)].sort(),
     fontsFromAldus: [...new Set(fontsFromAldus)].sort(),
+    fontSources,
+    fontsLeftOut,
   };
 
   const manifestPath = path.join(previewDir, "manifest.json");

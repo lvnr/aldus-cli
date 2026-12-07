@@ -81,8 +81,24 @@ Two kinds of typefaces have no public source: the few families Aldus keeps for
 older books (Lato, Vollkorn and others), and the fonts you added yourself in
 Aldus (Settings → Fonts). When you are signed in (`aldus login`), the build
 asks Aldus for those first, checks each file's hash and keeps it on this
-computer, so later builds need no sign-in. Without a sign-in, a font of your
-own goes in the book folder's `fonts/` (or name its folder with `--font-dir`).
+computer for that book (`.aldus/fonts.json` names them), so its later builds
+need no sign-in. `aldus pull` also puts your fonts in Aldus in the folder's
+`fonts/`. Without a sign-in, a font of your own goes in the book folder's
+`fonts/` (or name its folder with `--font-dir`).
+
+A build sets the pages with the faces Aldus's own layout is given, in the same
+order, so the same design is set the same way here and in Aldus:
+
+1. Aldus's type library first. A family it has is always drawn with its own
+   faces: a font file of the same family in the folder is left out, and the
+   build says so.
+2. The book folder's own font files, for that book only. They are never kept
+   where another book's build would read them.
+3. Your fonts in Aldus.
+
+The build names where each typeface came from (`Typefaces:` in its answer,
+`fontSources` in `--json`), and says when one is set from a file only this
+folder has, which Aldus's own layout doesn't have until you add it in Aldus.
 
 When a typeface can't be drawn here (the computer is offline, the name matches
 nothing, or Aldus has it and nobody is signed in), the pages are still laid out
@@ -93,7 +109,9 @@ real typeface. `fontsFetched` names the families fetched for the build, and
 
 A push sends everything together or nothing. If the book points to a picture
 that isn't in the folder, nothing is sent until it's there, so Aldus never shows
-a broken book.
+a broken book. What Aldus changed meanwhile (the book's settings, pages its
+layout made) comes in right after the push, so the copy is Aldus's latest;
+only when that can't be done does the push say to pull.
 
 ## Make the book's files
 

@@ -49,7 +49,7 @@ import {
 import { login, OAuthError, revokeToken, TokenSession } from "./oauth.js";
 import { DEFAULT_PARALLEL, listRunners, type RunnerEvent, type RunnerState, runRunner, stopRunners } from "./runner.js";
 import { CLI_VERSION, PACKAGE_NAME } from "./version.js";
-import { buildLocalPages, MATENADAR_WASM_REVISION, type PreviewManifest } from "./wasm.js";
+import { buildLocalPages, type FontSource, MATENADAR_WASM_REVISION, type PreviewManifest } from "./wasm.js";
 
 export { CLI_VERSION, PACKAGE_NAME };
 
@@ -252,20 +252,22 @@ async function linksOf(dir: string, lock: LockFile): Promise<BookLinks> {
  * checkpoint gives them: `aldus pages build` reads them for a design whose pages take the
  * book's trim. Never a reason to fail a pull.
  */
-async function saveBookSettings(dir: string, checkpoint: CheckpointResponse, api: AldusApiClient): Promise<void> {
+async function saveBookSettings(dir: string, checkpoint: CheckpointResponse, api: AldusApiClient): Promise<boolean> {
   try {
     const entry = checkpoint.files?.[SETTINGS_REL_PATH];
-    if (!entry) return;
+    if (!entry) return false;
     const target = path.join(dir, ...SETTINGS_REL_PATH.split("/"));
     const held = await readFile(target).catch(() => null);
-    if (held && sha256Hex(new Uint8Array(held.buffer, held.byteOffset, held.byteLength)) === entry.sha256) return;
+    if (held && sha256Hex(new Uint8Array(held.buffer, held.byteOffset, held.byteLength)) === entry.sha256) return false;
     const url = downloadUrlForEntry(checkpoint, entry);
-    if (!url) return;
+    if (!url) return false;
     const bytes = await api.downloadBlob(url, entry.sha256);
     await mkdir(path.dirname(target), { recursive: true });
     await writeFile(target, bytes);
+    return true;
   } catch {
     // The settings stay as they were.
+    return false;
   }
 }
 
@@ -483,15 +485,17 @@ async function cmdInit(args: ParsedArgs, ctx: Ctx): Promise<number> {
   return 0;
 }
 
-async function cmdPull(args: ParsedArgs, ctx: Ctx): Promise<number> {
-  const jsonMode = boolFlag(args.flags, "json");
-  const force = boolFlag(args.flags, "force");
-  const dir = targetDir(ctx, args.flags);
-  const lock = await requireLock(dir);
+type BringIn =
+  | { ok: true; remote: CheckpointResponse; downloaded: string[]; removed: string[]; settings: boolean; fileCount: number; links: BookLinks }
+  | { ok: false; remote: CheckpointResponse; conflicts: string[] };
+
+/**
+ * Brings the local copy up to Aldus's latest version: every file whose bytes differ, those removed
+ * in Aldus taken away, the book's settings beside the lock. A file changed here and in Aldus is a
+ * conflict, and nothing is touched (unless `force`, which takes Aldus's).
+ */
+async function bringIn(ctx: Ctx, dir: string, lock: LockFile, api: AldusApiClient, apiUrl: string, force: boolean): Promise<BringIn> {
   const scan = await scanWorkspace(dir, lock);
-
-  const { api, auth } = await apiFor(ctx, lock.apiUrl);
-
   const remote = await api.getCheckpoint(lock.bookId);
   const remoteFiles = Object.fromEntries(bookEntries(remote).map((entry) => [entry.path, entry]));
 
@@ -516,22 +520,7 @@ async function cmdPull(args: ParsedArgs, ctx: Ctx): Promise<number> {
   }
 
   conflicts.sort();
-  if (conflicts.length > 0 && !force) {
-    emitErr(
-      ctx,
-      jsonMode,
-      {
-        ok: false,
-        conflict: true,
-        conflicts,
-        baseRevision: lock.baseRevision,
-        remoteRevision: remote.revision,
-        message: `Aldus has a newer version of ${plural(conflicts.length, "file")} you also changed here: ${conflicts.join(", ")}. Send yours with \`aldus push\` first, or run \`aldus pull --force\` to take Aldus's.`,
-      },
-      `Aldus has a newer version of ${plural(conflicts.length, "file")} you also changed here:\n${conflicts.map((p) => `  - ${p}`).join("\n")}\nSend yours with \`aldus push\` first, or run \`aldus pull --force\` to take Aldus's.`,
-    );
-    return 1;
-  }
+  if (conflicts.length > 0 && !force) return { ok: false, remote, conflicts };
 
   // Determine files to download (skip files already matching exact sha256 on disk).
   const toDownload = Object.values(remoteFiles).filter((entry) => {
@@ -586,13 +575,44 @@ async function cmdPull(args: ParsedArgs, ctx: Ctx): Promise<number> {
     lastSyncedAt: ctx.now().toISOString(),
     files: nextLockFiles,
   });
-  const meta = await saveBookMeta(dir, remote, lock.bookId, auth.apiUrl, ctx.now());
-  await saveBookSettings(dir, remote, api);
+  const meta = await saveBookMeta(dir, remote, lock.bookId, apiUrl, ctx.now());
+  const settings = await saveBookSettings(dir, remote, api);
   await seedRunnerFiles(ctx, dir, remote.workspaceId ?? lock.workspaceId, nextLockFiles);
   if (!existsSync(path.join(dir, "AGENTS.md"))) {
     await writeAgentFiles(dir, { bookId: lock.bookId, links: meta.links });
   }
 
+  return { ok: true, remote, downloaded: toDownload.map((f) => f.path), removed, settings, fileCount: Object.keys(nextLockFiles).length, links: meta.links };
+}
+
+async function cmdPull(args: ParsedArgs, ctx: Ctx): Promise<number> {
+  const jsonMode = boolFlag(args.flags, "json");
+  const force = boolFlag(args.flags, "force");
+  const dir = targetDir(ctx, args.flags);
+  const lock = await requireLock(dir);
+
+  const { api, auth } = await apiFor(ctx, lock.apiUrl);
+  const brought = await bringIn(ctx, dir, lock, api, auth.apiUrl, force);
+
+  if (!brought.ok) {
+    const { conflicts, remote } = brought;
+    emitErr(
+      ctx,
+      jsonMode,
+      {
+        ok: false,
+        conflict: true,
+        conflicts,
+        baseRevision: lock.baseRevision,
+        remoteRevision: remote.revision,
+        message: `Aldus has a newer version of ${plural(conflicts.length, "file")} you also changed here: ${conflicts.join(", ")}. Send yours with \`aldus push\` first, or run \`aldus pull --force\` to take Aldus's.`,
+      },
+      `Aldus has a newer version of ${plural(conflicts.length, "file")} you also changed here:\n${conflicts.map((p) => `  - ${p}`).join("\n")}\nSend yours with \`aldus push\` first, or run \`aldus pull --force\` to take Aldus's.`,
+    );
+    return 1;
+  }
+
+  const { remote, downloaded, removed } = brought;
   emitOut(
     ctx,
     jsonMode,
@@ -601,14 +621,14 @@ async function cmdPull(args: ParsedArgs, ctx: Ctx): Promise<number> {
       bookId: lock.bookId,
       previousRevision: lock.baseRevision,
       revision: remote.revision,
-      downloaded: toDownload.map((f) => f.path),
+      downloaded,
       removed,
-      fileCount: Object.keys(nextLockFiles).length,
-      links: meta.links,
+      fileCount: brought.fileCount,
+      links: brought.links,
     },
-    remote.revision === lock.baseRevision && toDownload.length === 0 && removed.length === 0
+    remote.revision === lock.baseRevision && downloaded.length === 0 && removed.length === 0
       ? `Already up to date with Aldus (version ${remote.revision}).`
-      : `Brought in version ${remote.revision} from Aldus (${plural(toDownload.length, "file")} updated, ${removed.length} removed).`,
+      : `Brought in version ${remote.revision} from Aldus (${plural(downloaded.length, "file")} updated, ${removed.length} removed).`,
   );
   return 0;
 }
@@ -739,7 +759,7 @@ async function cmdPush(args: ParsedArgs, ctx: Ctx): Promise<number> {
     return 0;
   }
 
-  const { api } = await apiFor(ctx, lock.apiUrl);
+  const { api, auth } = await apiFor(ctx, lock.apiUrl);
 
   const changed = [...scan.added, ...scan.modified];
   const putEntries: CommitCheckpointFile[] = [];
@@ -843,13 +863,27 @@ async function cmdPush(args: ParsedArgs, ctx: Ctx): Promise<number> {
     };
   }
 
-  await writeLock(dir, {
+  const sentLock: LockFile = {
     ...lock,
     baseRevision: commitResult.revision,
     lastSyncedAt: commitResult.committedAt,
     files: nextLockFiles,
-  });
+  };
+  await writeLock(dir, sentLock);
   await seedRunnerFiles(ctx, dir, lock.workspaceId, nextLockFiles);
+
+  // What changed in Aldus meanwhile comes in now: every change here was just sent, so nothing here is lost.
+  // Before 0.4.1 the answer only said to pull, after a push whose book Aldus had moved on (its settings, a layout).
+  const newer = commitResult.changedSince ?? [];
+  let broughtIn: string[] = [];
+  let stillNewer = newer;
+  if (newer.length > 0) {
+    const brought = await bringIn(ctx, dir, sentLock, api, auth.apiUrl, false).catch(() => null);
+    if (brought?.ok) {
+      broughtIn = [...brought.downloaded, ...brought.removed, ...(brought.settings ? [SETTINGS_REL_PATH] : [])].sort();
+      stillNewer = [];
+    }
+  }
   const links = await linksOf(dir, lock);
 
   emitOut(
@@ -867,6 +901,7 @@ async function cmdPush(args: ParsedArgs, ctx: Ctx): Promise<number> {
       fileCount: commitResult.fileCount,
       recorded: commitResult.recorded ?? [],
       changedSince: commitResult.changedSince ?? [],
+      broughtIn,
       keptParts: commitResult.keptParts ?? [],
       warnings: commitResult.warnings ?? [],
       links,
@@ -874,8 +909,9 @@ async function cmdPush(args: ParsedArgs, ctx: Ctx): Promise<number> {
     [
       `Sent to Aldus as version ${commitResult.revision}: ${plural(putEntries.length, "file")} new or changed, ${scan.deleted.length} removed.`,
       ...((commitResult.recorded ?? []).length > 0 ? [`In the book now: ${(commitResult.recorded ?? []).map((part) => part.label).join(", ")}.`] : []),
-      ...((commitResult.changedSince ?? []).length > 0
-        ? [`Aldus has newer copies of ${plural((commitResult.changedSince ?? []).length, "file")} (${(commitResult.changedSince ?? []).join(", ")}): run \`aldus pull\` before you go on.`]
+      ...(broughtIn.length > 0 ? [`Brought in Aldus's newer copies of ${plural(broughtIn.length, "file")} (${broughtIn.join(", ")}).`] : []),
+      ...(stillNewer.length > 0
+        ? [`Aldus has newer copies of ${plural(stillNewer.length, "file")} (${stillNewer.join(", ")}): run \`aldus pull\` before you go on.`]
         : []),
       ...(commitResult.warnings ?? []).map((warning) => `Note: ${warning}`),
       `See it in Aldus: ${links.book}`,
@@ -950,6 +986,16 @@ async function cmdPagesBuild(args: ParsedArgs, ctx: Ctx): Promise<number> {
 
   const fromAldus = result.fontsFromAldus ?? [];
   const fromPublic = (result.fontsFetched ?? []).filter((family) => !fromAldus.includes(family));
+  const sources = result.fontSources ?? [];
+  const sourceWords = (source: FontSource) =>
+    source.from === "library"
+      ? "Aldus's type library"
+      : source.from === "aldus"
+        ? `your fonts in Aldus${source.files?.length ? `, ${source.files.join(", ")}` : ""}`
+        : source.from === "folder"
+          ? `only in this folder, ${(source.files ?? []).join(", ")}`
+          : "a stand-in";
+  const folderOnly = sources.filter((source) => source.from === "folder");
   const errors = result.diagnostics.filter((d) => d.severity === "error").length;
   const warnings = result.diagnostics.filter((d) => d.severity === "warning").length;
 
@@ -961,6 +1007,13 @@ async function cmdPagesBuild(args: ParsedArgs, ctx: Ctx): Promise<number> {
       `Laid out ${plural(result.pageCount, "page")} from ${result.doc} into ${path.relative(dir, result.previewDir) || result.previewDir}.`,
       ...(fromAldus.length > 0 ? [`Fetched the font files of ${listOf(fromAldus)} from Aldus; they are kept on this computer.`] : []),
       ...(fromPublic.length > 0 ? [`Fetched the font files of ${listOf(fromPublic)} (Aldus's type library) from their public sources; they are kept on this computer.`] : []),
+      ...(sources.length > 0 ? [`Typefaces: ${sources.map((source) => `${source.family} (${sourceWords(source)})`).join("; ")}.`] : []),
+      ...(folderOnly.length > 0
+        ? [`${listOf(folderOnly.map((source) => source.family))} ${folderOnly.length === 1 ? "is" : "are"} set from this folder's font files, which Aldus's own layout doesn't have: add ${folderOnly.length === 1 ? "it" : "them"} in Aldus (Settings → Fonts) for the pages Aldus lays out to match.`]
+        : []),
+      ...(result.fontsLeftOut ?? []).map(
+        (left) => `Left out ${left.file}: ${listOf(left.families)} ${left.families.length === 1 ? "is one" : "are"} of Aldus's own typefaces, so the type library's faces set ${left.families.length === 1 ? "it" : "them"}, here as in Aldus.`,
+      ),
       ...(result.fontNote ? [result.fontNote] : []),
       `Problems: ${plural(errors, "error")}, ${plural(warnings, "warning")}${errors + warnings > 0 ? " (see `aldus look`)" : ""}.`,
       ...(result.skippedEdits > 0
