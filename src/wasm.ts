@@ -16,7 +16,7 @@ import { ALDUS_TYPE_LIBRARY, type AskAldusForFonts, familiesIn, familiesNotFound
 import { readLock, sha256Hex } from "./lock.js";
 
 /** Matches `src/vision/engine/revision.ts` (`public/matenadar/<first 12>/matenadar.wasm`). */
-export const MATENADAR_WASM_REVISION = "e14632194d0865d353178bec32d74e8bd1ab683a";
+export const MATENADAR_WASM_REVISION = "076b718c541b8cd4e19f5ff17040f0d94315b90f";
 export const MATENADAR_WASM_SHORT_REV = MATENADAR_WASM_REVISION.slice(0, 12);
 export const SOFT_PPI = 200;
 
@@ -788,7 +788,7 @@ export async function buildLocalPages(
       );
       if (skippedEdits < design.edits.length) {
         doc = engine.document();
-        opened = engine.open(doc, options.check);
+        opened = { pages: engine.pages().length, diagnostics: engine.diagnostics() };
       }
     } catch (error) {
       if (!(error instanceof CannotApplyError) && !(error instanceof MatenadarEngineError)) throw error;

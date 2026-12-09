@@ -1,6 +1,6 @@
 {
   "name": "@askaldus/cli",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Work on your Aldus books in a local folder: sign in, pull, lay out pages locally, push, make the book's files, and let this computer do Aldus's heavy work.",
   "keywords": [
     "aldus",
